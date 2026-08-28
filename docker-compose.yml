@@ -1,0 +1,168 @@
+# docker-compose.yml — Langfuse 自托管官方 Web UI（本地观测 trace，localhost:3000）
+#
+# 参考 docs/langfuse-monitoring.md 的「自托管 - Docker Compose」方案（非 HA、本地/小规模）。
+# UI 端口默认 3000，可用 --env-file .env.langfuse 里的 LANGFUSE_HOST / LANGFUSE_PORT 覆盖。
+#
+# 由 scripts/langfuse-up.ps1 一键启动/配置；也可手动：
+#   docker compose --env-file .env.langfuse up -d
+#
+# 首次启动后在 http://localhost:3000 完成本地账号/项目创建，即可在 UI 查看 SDK 上报的 trace。
+name: langfuse-local
+
+x-langfuse-common: &langfuse-common
+  image: langfuse/langfuse:3
+  pull_policy: always
+  restart: unless-stopped
+  environment:
+    NODE_ENV: production
+    # 事务数据 / 项目 / 加密 API key / 设置
+    DATABASE_URL: postgresql://postgres:postgres@langfuse-postgres:5432/postgres
+    # Web/Worker 服务端密钥与加密（--env-file 提供，dev 兜底默认值不用于生产）
+    NEXTAUTH_URL: ${LANGFUSE_HOST:-http://localhost:3000}
+    NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:-dev-nextauth-secret-change-me}
+    SALT: ${SALT:-dev-salt-change-me}
+    ENCRYPTION_KEY: ${ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+    # OLAP：traces / observations / scores
+    CLICKHOUSE_URL: http://clickhouse:8123
+    CLICKHOUSE_MIGRATION_URL: clickhouse://${CLICKHOUSE_USER:-default}:${CLICKHOUSE_PASSWORD:-clickhouse}@clickhouse:9000/default
+    CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+    CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
+    CLICKHOUSE_DB: ${CLICKHOUSE_DB:-default}
+    # 单节点本地部署：禁用 ON CLUSTER + ReplicatedMergeTree，无需 Zookeeper/Keeper
+    CLICKHOUSE_CLUSTER_ENABLED: "false"
+    # 队列 / 缓存
+    REDIS_HOST: redis
+    REDIS_PORT: 6379
+    REDIS_AUTH: ""
+    REDIS_CONNECTION_STRING: redis://redis:6379
+    # 原始事件与多模态附件（S3 兼容）
+    MINIO_ENDPOINT: minio
+    MINIO_PORT: 9000
+    MINIO_ACCESS_KEY: minio-access
+    MINIO_SECRET_KEY: minio-secret
+    MINIO_BUCKET_NAME: langfuse
+    MINIO_SSL: "false"
+    # S3 对象存储（minio）：事件 / 媒体上传，本镜像构建要求必填
+    LANGFUSE_S3_EVENT_UPLOAD_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
+    LANGFUSE_S3_EVENT_UPLOAD_REGION: ${LANGFUSE_S3_EVENT_UPLOAD_REGION:-auto}
+    LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID:-minio-access}
+    LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY:-minio-secret}
+    LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: ${LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT:-http://minio:9000}
+    LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE:-true}
+    LANGFUSE_S3_EVENT_UPLOAD_PREFIX: ${LANGFUSE_S3_EVENT_UPLOAD_PREFIX:-events/}
+    LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: ${LANGFUSE_S3_MEDIA_UPLOAD_BUCKET:-langfuse}
+    LANGFUSE_S3_MEDIA_UPLOAD_REGION: ${LANGFUSE_S3_MEDIA_UPLOAD_REGION:-auto}
+    LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID:-minio-access}
+    LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY:-minio-secret}
+    LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://minio:9000}
+    LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE:-true}
+    LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: ${LANGFUSE_S3_MEDIA_UPLOAD_PREFIX:-media/}
+    # 首次开箱初始化本地项目（--env-file 提供；缺省则 UI 内手动创建）
+    LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-demo@example.com}
+    LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-Demo User}
+    LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-password}
+    LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-}
+    LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-JingGuan}
+    LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-jingguan-project}
+    LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+    LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-pk-lf-init-placeholder}
+    LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-sk-lf-init-placeholder}
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-24.6-alpine}
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
+      CLICKHOUSE_DB: default
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --query 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  langfuse-postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - langfuse-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio-access
+      MINIO_ROOT_PASSWORD: minio-secret
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  langfuse-web:
+    <<: *langfuse-common
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      langfuse-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "${LANGFUSE_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/public/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  langfuse-worker:
+    <<: *langfuse-common
+    image: langfuse/langfuse-worker:3
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      langfuse-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+volumes:
+  clickhouse-data:
+  langfuse-postgres-data:
+  redis-data:
+  minio-data:
