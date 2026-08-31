@@ -12,6 +12,7 @@ wheels/
 # Environment variables / secrets
 .env
 .env.langfuse
+.env.example
 
 # Work artifacts / temporary files
 .scratch/
