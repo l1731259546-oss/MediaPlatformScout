@@ -19,7 +19,6 @@ tmp/
 collected_works/
 works/
 large_tool_results/
-bin/
 
 # Stray nested copy
 c/
