@@ -1,4 +1,4 @@
-"""项目根入口：把 CLI 编排交给 `YuanMa.main`（#09）。
+﻿"""项目根入口：把 CLI 编排交给 `yuanma.main`（#09）。
 
 用法：
     python main.py                       # 交互式问卷驱动完整流程（采集→评审→HTML，Langfuse 观测）
@@ -7,7 +7,7 @@
 
 import sys
 
-from YuanMa.main import main, smoke_test
+from yuanma.main import main, smoke_test
 
 
 if __name__ == "__main__":

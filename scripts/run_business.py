@@ -1,4 +1,4 @@
-"""run_business.py — 真实触网端到端驱动：Orchestrator 派发 → Collector 真浏览器抓 → Reviewer 真评审。
+﻿"""run_business.py — 真实触网端到端驱动：Orchestrator 派发 → Collector 真浏览器抓 → Reviewer 真评审。
 
 用法：python scripts/run_business.py [root_dir]
 
@@ -13,13 +13,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# 脚本位于 scripts/ 子目录：把仓库根加入 sys.path，使 `YuanMa` 可导入。
+# 脚本位于 scripts/ 子目录：把仓库根加入 sys.path，使 `yuanma` 可导入。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from YuanMa.agents import build_orchestrator
-from YuanMa.harness import stream_orchestrator
-from YuanMa.html_report import generate_html_report
-from YuanMa.storage import list_work_items
+from yuanma.agents import build_orchestrator
+from yuanma.harness import stream_orchestrator
+from yuanma.html_report import generate_html_report
+from yuanma.storage import list_work_items
 
 
 def build_task_message() -> str:
