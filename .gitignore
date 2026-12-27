@@ -1,28 +1,57 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-
-# Environment variables / secrets
+# Local credentials and login state
 .env
-.env.langfuse
-.env.example
+.env.*
+!.env.example
+!.env.template
+.envrc
+.aws/
+.codex/
+secrets/
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+cookies*.json
+storage_state*.json
+storageState*.json
+.auth/
+.opencli/
+browser-profile*/
+browser_profile*/
+chrome-profile*/
+user-data-dir/
 
-# Work artifacts / temporary files
+# Python and local tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+node_modules/
+
+# Runtime data and generated artifacts
+runs/
+.scratch/tmp/
+*.log
+*.sqlite*
+*.db
+artifacts/
+downloads/
+traces/
+collected-works/
+
+# Merged from remote baseline / project scope (2026-12-27)
 .scratch/
+interaction/
 tmp/
 collected_works/
 works/
 large_tool_results/
-
-# Stray nested copy
-c/
-
-# Local IDE / tooling config
 .trae/
+build/
+*.egg-info/
+codex-output/tools/*.zip

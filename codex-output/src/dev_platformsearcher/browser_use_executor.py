@@ -1,0 +1,250 @@
+"""Browser Use 1.0.12 pilot. One isolated browser driver, no autonomous Agent."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+
+class BrowserUseError(RuntimeError):
+    pass
+
+
+def _command(h, request):
+    target = request["target"]
+    h.switch_tab(target, activate=False)
+    if h.current_tab()["targetId"] != target or h.page_info()["url"] != request["expected"]:
+        raise BrowserUseError("identity_mismatch")
+    if request["action"] == "open":
+        result = h.goto_url(request["url"])
+        if result.get("errorText") or not h.wait_for_load(timeout=12):
+            raise BrowserUseError("navigation_failed")
+        data = h.page_info()["url"]
+    elif request["action"] == "snapshot":
+        data = {"url": h.page_info()["url"], "snapshot": h.js("document.body.innerText")}
+    else:
+        raise BrowserUseError("unsupported_command")
+    if h.current_tab()["targetId"] != target:
+        raise BrowserUseError("target_changed")
+    return data
+
+
+async def _worker():
+    from importlib.metadata import version
+    if version("browser-use") != "1.0.12":
+        raise BrowserUseError("version_mismatch")
+    from browser_use import Browser
+
+    endpoint = input()
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", endpoint):
+        raise BrowserUseError("invalid_endpoint")
+    browser = Browser(cdp_url=endpoint, live_view=False)
+    try:
+        os.environ.update(await browser.start())
+        from browser_harness import helpers
+        if browser.kind != "cdp" or "browser_use.agent" in sys.modules:
+            raise BrowserUseError("unexpected_driver")
+        print(json.dumps({"ready": True, "version": version("browser-use")}), flush=True)
+        for line in sys.stdin:
+            try:
+                data = _command(helpers, json.loads(line))
+                row = {"data": data}
+            except Exception as exc:
+                row = {"error": str(exc) if isinstance(exc, BrowserUseError) else type(exc).__name__}
+            print(json.dumps(row, ensure_ascii=False), flush=True)
+    finally:
+        await browser.stop()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--worker"]:
+        raise SystemExit(2)
+    try:
+        asyncio.run(_worker())
+    except Exception as exc:
+        print(json.dumps({"error": "driver_" + type(exc).__name__}), flush=True)
+        raise SystemExit(1)
+    raise SystemExit(0)
+
+
+from .browser_session import BrowserSession, WaitingForUser
+from .task_state import BudgetExhausted, WorkKey
+from .work_store import WorkStore
+
+
+@dataclass(frozen=True)
+class Operation:
+    command: str
+    tab: str
+    elapsed_ms: float
+    error: str | None
+    external_model_cost: str  # not_applicable or unknown, never an estimated zero
+
+
+def _origin(url):
+    p = urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname or p.username is not None:
+        raise ValueError("需要授权的 HTTP(S) 来源")
+    return p.scheme, p.hostname, p.port
+
+
+async def _target(page):
+    cdp = await page.context.new_cdp_session(page)
+    try:
+        return (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+    finally:
+        await cdp.detach()
+
+
+class BrowserUseExecutor:
+    """Use inside B18's async context. Start before creating the detail tab."""
+
+    def __init__(self, session: BrowserSession, store: WorkStore, *, platform: str,
+                 landing: str, python: Path | None = None, trace=None):
+        self.session, self.store, self.trace = session, store, trace
+        self.platform = platform.strip().casefold()
+        if not self.platform:
+            raise ValueError("缺少平台标识")
+        self.landing, self.origin = landing, _origin(landing)
+        self.python = python or Path(__file__).resolve().parents[2]/"tools/browser-use/.venv/bin/python"
+        self.operations: list[Operation] = []
+        self._lock = asyncio.Lock()
+        self._process = self._tmp = None
+        self._stopped = False
+
+    async def __aenter__(self):
+        if not self.session.cdp_endpoint or self._stopped:
+            raise BrowserUseError("B18_loopback_required")
+        return self
+
+    async def __aexit__(self, *exc):
+        self._stopped = True
+        proc = self._process
+        try:
+            if proc:
+                proc.stdin.close()
+                try:
+                    await asyncio.wait_for(proc.wait(), 10)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    raise BrowserUseError("driver_shutdown_timeout") from None
+                if proc.returncode and not exc[0]:
+                    raise BrowserUseError("driver_shutdown_failed")
+        finally:
+            if self._tmp:
+                self._tmp.cleanup()
+
+    async def _exchange(self, line):
+        p = self._process
+        async with asyncio.timeout(35):
+            p.stdin.write((line+"\n").encode())
+            await p.stdin.drain()
+            raw = await p.stdout.readline()
+        if not raw:
+            raise BrowserUseError("driver_disconnected")
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            raise BrowserUseError("invalid_driver_output") from None
+        if not isinstance(row, dict) or "error" in row:
+            raise BrowserUseError(row.get("error") if isinstance(row, dict) else "bad_response")
+        return row
+
+    async def _start(self, page):
+        if len(page.context.pages) != 1 or self.session.config.max_tabs < 2:
+            raise BrowserUseError("bootstrap_needs_one_free_slot")
+        root = Path(__file__).resolve().parents[3]/".scratch/tmp"
+        self._tmp = TemporaryDirectory(dir=root)
+        env = dict(PATH=os.environ.get("PATH",""), HOME=self._tmp.name, TMPDIR=self._tmp.name,
+                   BH_RUNTIME_DIR=self._tmp.name, BH_AGENT_WORKSPACE=self._tmp.name, PYTHON_DOTENV_DISABLED="1",
+                   ANONYMIZED_TELEMETRY="false", BH_TELEMETRY="0", BROWSER_USE_SETUP_LOGGING="false")
+        self._process = await asyncio.create_subprocess_exec(
+            str(self.python), "-I", "-B", str(Path(__file__).resolve()), "--worker",
+            cwd=self._tmp.name, env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2**20)
+        ready = await self._exchange(self.session.cdp_endpoint)
+        if ready != {"ready": True, "version":"1.0.12"} or page.context.pages != [page]:
+            raise BrowserUseError("bootstrap_target_mismatch")
+
+    async def _step(self, tab, action, expected, url=None):
+        async def run(page):
+            if page.url != expected:
+                raise BrowserUseError("unexpected_page")
+            target = await _target(page)
+            if not self._process:
+                await self._start(page)
+            row = await self._exchange(json.dumps(dict(action=action, target=target, expected=expected, url=url)))
+            if page.is_closed() or await _target(page) != target:
+                raise BrowserUseError("target_changed")
+            return page.url, row["data"]
+
+        start, error = time.monotonic(), None
+        try:
+            span = self.trace.event("browser_use."+action, backend="browser-use",
+                                    module_id="B20", agent_role="collector") if self.trace else nullcontext()
+            with span:
+                result = await self.session.perform(self.platform, tab, run)
+                if isinstance(result, WaitingForUser):
+                    return result
+                current, data = result
+                reported = data if action=="open" else data["url"]
+                if current != (url or expected) or reported != current:
+                    raise BrowserUseError("navigation_unconfirmed")
+                return data
+        except BaseException as exc:
+            self._stopped = True
+            error = str(exc) if isinstance(exc, BrowserUseError) else type(exc).__name__
+            raise
+        finally:
+            self.operations.append(Operation(action, tab, (time.monotonic()-start)*1000,
+                                             error, "unknown" if error else "not_applicable"))
+
+    async def _read(self, tab, url, key=None):
+        if self._stopped or not self.session.cdp_endpoint:
+            raise BrowserUseError("session_unavailable")
+        if _origin(url) != self.origin:
+            raise ValueError("目标不在授权站点")
+        seed = self.landing.partition("#")[0]+"#scout-"+uuid4().hex
+        status = await self.session.navigate(self.platform, tab, seed)
+        if isinstance(status, WaitingForUser):
+            return status
+        if status != 200:
+            raise BrowserUseError("landing_failed")
+        opened = await self._step(tab, "open", seed, url)
+        if isinstance(opened, WaitingForUser):
+            return opened
+        if key:
+            self.store.task.enter_detail(key)
+        return await self._step(tab, "snapshot", url)
+
+    async def feed(self, url):
+        async with self._lock:
+            return await self._read("feed", url)
+
+    async def detail(self, key: WorkKey, url: str, package):
+        async with self._lock:
+            if key.platform != self.platform:
+                raise ValueError("作品平台不匹配")
+            saved = self.store.captures(key)
+            if saved:
+                return saved[-1]
+            if key in self.store.task.visited():
+                raise BrowserUseError("previous_entry_incomplete")
+            if not self.store.task.progress().remaining:
+                raise BudgetExhausted("浏览额度已耗尽")
+            view = await self._read("detail", url, key)
+            if isinstance(view, WaitingForUser):
+                return view
+            if not view.get("snapshot"):
+                raise BrowserUseError("empty_snapshot")
+            return self.store.save(key, url, **package(view))
