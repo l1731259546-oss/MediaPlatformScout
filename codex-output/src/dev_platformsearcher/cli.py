@@ -14,6 +14,13 @@ import time
 
 REFRESH_MS = 1000
 POLL = .05
+PILOT_BACKEND = "browser-use"
+
+
+def default_browser_executor():
+    """Resolve the pilot driver only when a browser source is requested."""
+    from .browser_use_executor import BrowserUseExecutor
+    return BrowserUseExecutor
 
 
 def feed(path):
@@ -127,6 +134,8 @@ async def serve(args, pipe, setup):
                 send(dict(kind="invalid",command=seq,received_ns=received,error=type(exc).__name__))
 
     with trace.task() if trace else nullcontext():
+        if factory:
+            service.browser_executor = default_browser_executor()
         pages = factory(service, cfg) if factory else nullcontext(source)
         async with pages as source, asyncio.TaskGroup() as group:
             group.create_task(send_events())
@@ -185,7 +194,7 @@ def main(argv=None, *, worker_setup=None, source_factory=None):
     if source_factory is None:
         parser.add_argument("--feed",type=Path,required=True,help="已授权 JSON 页面数组")
     parser.add_argument("--platform",action="append",default=[])
-    parser.add_argument("--backend",choices=("browser-use","opencli"),default="browser-use")
+    parser.add_argument("--backend",choices=(PILOT_BACKEND,),default=PILOT_BACKEND)
     parser.add_argument("--root",type=Path,default=Path("tasks"))
     parser.add_argument("--dev",action="store_true")
     parser.add_argument("--json",action="store_true")
