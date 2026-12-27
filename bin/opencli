@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-# opencli 的 Git-bash 启动垫片（opencli 本身是 npm 的 .CMD，bash 无法直接解析）。
-# 用法：bash bin/opencli <args...>（或加入 PATH 后直接 opencli <args...>）
-exec "C:/Program Files/nodejs/node.exe" \
-  "C:/Users/Admin1/AppData/Roaming/npm/node_modules/@jackwener/opencli/dist/src/main.js" "$@"
