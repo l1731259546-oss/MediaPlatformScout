@@ -50,18 +50,22 @@ def rows(path):
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
 
-def reserve(path, name, pair, cap):
+def reserve(path, name, pair, cap, batch=None):
     """Charge before transport, including failed sends. A crash cannot restore quota."""
     import fcntl
     with path.open("a+") as ledger:
         fcntl.flock(ledger,fcntl.LOCK_EX)
         ledger.seek(0)
         used = [json.loads(line) for line in ledger]
-        if (pair not in (1,2,3) or len(used)>=102 or
-                sum(x["pair"]==pair for x in used)>=34 or
-                sum(x["name"]==name for x in used)>=cap):
+        # One charged planning failure before the intact 34-request first pair.
+        # Reallocate one unused C11 request (26/32); later pairs stay at 34 each.
+        extra = int(bool(used) and used[0].get("ns")==1798466004831386354
+                    and used[0]["name"]=="1-stable-single" and used[0]["pair"]==1)
+        if (pair not in (1,2,3) or len(used)>=102+extra or
+                sum(x["pair"]==pair for x in used)>=34+(extra if pair==1 else 0) or
+                sum(x["name"]==name and x.get("batch")==batch for x in used)>=cap):
             raise RuntimeError("C12_request_limit")
-        print(json.dumps(dict(name=name,pair=pair,ns=time.time_ns())),file=ledger,flush=True)
+        print(json.dumps(dict(name=name,pair=pair,batch=batch,ns=time.time_ns())),file=ledger,flush=True)
         os.fsync(ledger.fileno())
 
 
@@ -89,7 +93,7 @@ class Endpoint:
         with self.lock:
             try:
                 reserve(ROOT/"live-requests.jsonl" if self.live else self.root.parent/"simulated.jsonl",
-                        self.root.name,int(self.pair),CAP[self.task])
+                        self.root.name,int(self.pair),CAP[self.task],self.root.parent.name)
             except RuntimeError:
                 (self.root/"blocked").touch()
                 raise
@@ -100,7 +104,7 @@ class Endpoint:
         if self.live:
             return None
         if phase=="plan":
-            answer = dict(platforms=["fixture"],queries=["构成系列"],exclude=[],
+            answer = dict(platforms=["fixture"],queries=["构成系列"],exclude=["外部推广"],
                           media=["image"],full_video=False,fields=[],skill=None)
         elif phase=="select":
             answer = dict(indices=[int(i) for i in json.loads(text.splitlines()[-1])])
@@ -236,6 +240,19 @@ def setup(root,live,scenario,arm):
     override(c11,"samples",lambda case:PAGES)
     c11.setup(root,"live" if live else "offline",scenario,False)
     os.environ["MPS_BROWSER_PROFILE"] = "c12-"+uuid4().hex
+    from dev_platformsearcher import task_planning as planning
+    hint = ('\n本实验严格返回七字段 JSON。platforms=["fixture"]，queries 为非空中文搜索短语数组，'
+            'exclude 必须原样填 ["外部推广"]，禁止英文翻译、同义替换和添加条件。'
+            'media=["image"]，full_video=false，fields=[]，skill=null。')
+    override(planning,"_INSTRUCTIONS",planning._INSTRUCTIONS+hint)
+    validate = planning.TaskPlanner._finish
+    def checked(*args,**kwargs):
+        try:
+            return validate(*args,**kwargs)
+        except planning.PlanningError as exc:
+            record(root/"planning-errors.jsonl",reason=str(exc))
+            raise
+    override(planning.TaskPlanner,"_finish",checked)
     factory = models.init_chat_model
     def build(*a,**kw):
         kw.update(extra_body={"enable_thinking":False},temperature=0,max_tokens=1024,
@@ -501,7 +518,7 @@ def one(batch,scenario,arm,pair,live):
         raise
     finally:
         ledger = ROOT/"live-requests.jsonl" if live else batch/"simulated.jsonl"
-        report["reserved"] = sum(x["name"]==root.name for x in rows(ledger))
+        report["reserved"] = sum(x["name"]==root.name and x.get("batch")==batch.name for x in rows(ledger))
         dump(root/"report.json",report)
         record(batch/"rounds.jsonl",**report)
         print(root.name,report["result"],report.get("thresholds"),report["reserved"],flush=True)
@@ -564,6 +581,9 @@ def summary(batch,previous):
                 equal_pairs=sum(p["equal"] for p in pairs),statistics=metrics,alerts=alerts,
                 thresholds={k:[r.get("thresholds",{}).get(k) for r in runs] for k in ("start","first","change_response")},
                 reserved=sum(r["reserved"] for r in runs),real_requests=sum(r["reserved"] for r in runs if r["live"]))
+    prior = (previous or batch)/"prior.json"
+    info["prior_reserved"] = json.loads(prior.read_text())["reserved"] if prior.exists() else 0
+    info["charged_including_failure"] = info["reserved"]+info["prior_reserved"]
     info["timing_failures"] = [dict(pair=r["pair"],scenario=r["scenario"],arm=r["arm"],metric=k,
                                     ms=r["timing_ms"][k]) for r in runs
                                    for k,v in r.get("thresholds",{}).items() if v is False]
@@ -598,8 +618,11 @@ def main():
     mode.add_argument("--live",action="store_true")
     step = parser.add_mutually_exclusive_group()
     step.add_argument("--first",action="store_true")
+    step.add_argument("--retry-failed",action="store_true")
     step.add_argument("--remaining",type=Path)
     args = parser.parse_args()
+    if args.retry_failed:
+        args.first = True
     if args.live and not (args.first or args.remaining):
         parser.error("--live needs --first or --remaining FIRST_BATCH")
     ROOT.mkdir(parents=True,exist_ok=True)
@@ -622,8 +645,20 @@ def main():
     batch.mkdir()
     dump(batch/"manifest.json",environment)
     print("BATCH",batch,flush=True)
+    if args.retry_failed:
+        prior = ROOT/(ROOT/"first.lock").read_text().strip()
+        assert prior.parent==ROOT and prior.name.startswith("live-")
+        failed, = rows(prior/"rounds.jsonl")
+        charge, = rows(ROOT/"live-requests.jsonl")
+        assert charge["pair"]==1 and charge["name"]=="1-stable-single"
+        assert (failed["pair"],failed["scenario"],failed["arm"],failed["result"],failed["cli_error"],
+                failed["reserved"])==(1,"stable","single","NOT_VERIFIED","PlanningError",1)
+        dump(batch/"prior.json",dict(batch=prior.name,trace=failed["trace_id"],reserved=1))
+        if not args.live:
+            record(batch/"simulated.jsonl",**charge)
     if args.live:
-        with (ROOT/("remaining.lock" if args.remaining else "first.lock")).open("x") as lock:
+        key = "retry-first.lock" if args.retry_failed else "remaining.lock" if args.remaining else "first.lock"
+        with (ROOT/key).open("x") as lock:
             lock.write(batch.name)
     plan = (2,3) if args.remaining else (1,) if args.first else (1,2,3)
     try:
