@@ -1,7 +1,9 @@
-"""CLI client for an owned local task service. Input pages are authorized JSON fixtures."""
+"""CLI client for an owned local task service. Authorized browser or JSON feed."""
 import argparse
 import asyncio
-from contextlib import nullcontext
+from contextlib import nullcontext, asynccontextmanager, AsyncExitStack
+from functools import partial
+from urllib.parse import urlsplit
 from dataclasses import asdict
 import json
 import multiprocessing as mp
@@ -35,6 +37,211 @@ def feed(path):
     return fetch
 
 
+# Browser source contract: same-origin work links in <main> or marked
+# data-work-id, with optional rel=next. The executor owns all navigation.
+_LINKS = """() => ({
+  links: Array.from(document.querySelectorAll('main a[href], a[data-work-id][href]'))
+    .filter(a => !a.relList.contains('next'))
+    .map(a => [a.href, a.dataset.workId || '', a.innerText.trim(),
+               a.dataset.promoted === 'true']),
+  next: document.querySelector('a[rel~=next]')?.href
+})"""
+
+_MEDIA = """async () => {
+  const media = [], missing = [];
+  const main = document.querySelector('main') || document.body;
+  const capture = (kind, element) => {
+    const c = document.createElement('canvas');
+    c.width = element.videoWidth || element.naturalWidth;
+    c.height = element.videoHeight || element.naturalHeight;
+    if (!c.width || !c.height || c.width*c.height > 16777216) throw Error();
+    c.getContext('2d').drawImage(element,0,0);
+    media.push([kind, 'image/png', c.toDataURL().split(',')[1]]);
+  };
+  const image = async (kind, img) => {
+    try {await img.decode(); capture(kind,img)} catch {missing.push(kind)}
+  };
+  for (const img of main.querySelectorAll('img')) await image('image',img);
+  const v = main.querySelector('video');
+  if (v) {
+    if (v.poster) { const img = new Image(); img.src=v.poster; await image('cover',img) }
+    else missing.push('cover');
+    try {
+      const wait = ev => new Promise((ok,fail) => {
+        v.addEventListener(ev,ok,{once:true}); setTimeout(fail,4000)
+      });
+      if (!v.readyState) {const ready=wait('loadedmetadata'); v.preload='auto'; await ready}
+      for (const part of [.15,.5,.85]) {
+        const ready = wait('seeked'); v.currentTime = v.duration*part;
+        await ready; capture('frame',v)
+      }
+    } catch {missing.push('frame')}
+    const t = v.querySelector('track[kind=captions],track[kind=subtitles]');
+    try {
+      if (!t || new URL(t.src).origin !== location.origin) throw Error();
+      const res = await fetch(t.src,{mode:'same-origin',redirect:'error'});
+      if (!res.ok) throw Error();
+      const text = await res.text();
+      if (!text.trim() || text.length>100000) throw Error();
+      media.push(['subtitle','text/vtt',text])
+    } catch {missing.push('subtitle')}
+  }
+  if (!media.length) missing.push('media');
+  return {media,missing,video:!!v,title:document.title}
+}"""
+
+
+class _CaptureMedia:
+    """Extract rendered materials while the detail target is still owned."""
+    async def _step(self, tab, *args):
+        from .workflow import WaitingForUser
+        result = await super()._step(tab, *args)
+        if tab == "detail" and isinstance(result, dict) and "snapshot" in result:
+            async def read(page):
+                if page.url != self.detail_url:
+                    raise RuntimeError("detail_target_changed")
+                async with asyncio.timeout(25):
+                    return await page.evaluate(_MEDIA)
+            data = await self.session.perform(self.platform, tab, read)
+            if isinstance(data, WaitingForUser):
+                return data
+            result["materials"] = data
+        return result
+
+
+def _package(key, view, full_video=False):
+    from base64 import b64decode
+    from .work_store import MediaInput
+    data = view["materials"]
+    media = [MediaInput(kind, mime, value.encode() if kind=="subtitle" else b64decode(value,validate=True))
+             for kind,mime,value in data["media"]]
+    missing = tuple(data["missing"])
+    if full_video and data["video"] and "video" not in missing and not any(m.kind=="video" for m in media):
+        missing += ("video",)
+    return dict(metadata=dict(work_id=key.work_id, title=data["title"], description=view["snapshot"],
+                              type="video" if data["video"] else "image"),
+                media=media, missing=missing)
+
+
+@asynccontextmanager
+async def browser_pages(args, service, cfg):
+    from .browser_session import BrowserSession
+    from .collection import Listing
+    from .task_state import WorkKey
+    from .workflow import WaitingForUser
+    tools = Path(__file__).resolve().parents[2]/"tools"
+    origin = urlsplit(args.browser_url)
+    landing = origin._replace(path="/", query="", fragment="").geturl()
+    platform, = args.platform
+    loop = asyncio.get_running_loop()
+    hybrid = args.backend == "hybrid"
+    options = dict(platform=platform, landing=landing, trace=service.trace)
+    async with AsyncExitStack() as stack:
+        session = await stack.enter_async_context(BrowserSession(
+            cfg.browser, expose_cdp=args.backend!="opencli",
+            extension_dir=tools/"opencli-extension" if args.backend!="browser-use" else None))
+        service.browser = session
+        drivers = {}
+        if args.backend != "browser-use":
+            from .opencli_executor import OpenCLIExecutor
+            class OpenDriver(_CaptureMedia, OpenCLIExecutor):
+                pass
+            drivers["opencli"] = OpenDriver(session,service.store,**options,
+                                             executable=tools/"node_modules/.bin/opencli")
+        if args.backend != "opencli":
+            from .browser_use_executor import BrowserUseExecutor
+            class UseDriver(_CaptureMedia, BrowserUseExecutor):
+                pass
+            drivers["browser-use"] = UseDriver(session,service.store,**options)
+        if hybrid:
+            from .hybrid_executor import HybridExecutor
+            async def identity(s):
+                if not args.login_cookie:
+                    return s._context
+                return next((c["value"] for c in await s._context.cookies(landing)
+                             if c["name"] == args.login_cookie), None)
+            executor = await stack.enter_async_context(HybridExecutor(
+                drivers["opencli"],drivers["browser-use"],initial=args.hybrid_first,
+                login_probe=identity,trace=service.trace))
+        elif args.backend=="browser-use":
+            executor = await stack.enter_async_context(drivers[args.backend])
+        else:
+            executor = drivers[args.backend]
+
+        def same_site(url):
+            p = urlsplit(url)
+            return (p.scheme,p.netloc)==(origin.scheme,origin.netloc)
+
+        async def resolve(key,url,full_video):
+            for driver in drivers.values():
+                driver.detail_url = url
+            while True:
+                result = await executor.detail(key,url,lambda view:_package(key,view,full_video))
+                if not isinstance(result,WaitingForUser):
+                    return result
+                service._blocked = result
+                service._resume.clear()
+                service._activity("collector","WAITING_FOR_USER",reason=result.reason)
+                await service._resume.wait()
+                if service.stopping:
+                    raise InterruptedError("detail_stopped")
+                # A delayed challenge may have appeared after the debit.
+                # Read the restored target without another detail entry.
+                if key in service.task.visited():
+                    driver = drivers[executor.owner if hybrid else args.backend]
+                    view = (await driver._step("detail",url,"snapshot") if driver is drivers.get("opencli")
+                            else await driver._step("detail","snapshot",url))
+                    if isinstance(view,WaitingForUser):
+                        raise RuntimeError("detail_not_restored")
+                    return service.store.save(key,url,**_package(key,view,full_video))
+
+        def load(key,url,instruction):
+            scope = json.loads(instruction.rsplit("\n",1)[-1])
+            return asyncio.run_coroutine_threadsafe(resolve(key,url,"video" in scope["media"]),loop).result()
+
+        cursor, seen = args.browser_url, set()
+        async def fetch(direction):
+            nonlocal cursor
+            if not cursor or cursor in seen:
+                return None
+            if hybrid and executor.owner == args.hybrid_first and service.store.keys():
+                target = "browser-use" if executor.owner=="opencli" else "opencli"
+                try:
+                    notice = await executor.handoff(target)
+                finally:
+                    service._emit("handoff",**asdict(executor.transfers[-1]))
+                if isinstance(notice,WaitingForUser):
+                    return notice
+            view = await executor.feed(cursor)
+            if isinstance(view,WaitingForUser):
+                return view
+            async def links(page):
+                if page.url != cursor:
+                    raise RuntimeError("feed_target_changed")
+                return await page.evaluate(_LINKS)
+            data = await session.perform(platform,"feed",links)
+            if isinstance(data,WaitingForUser):
+                return data
+            page = []
+            for url,identifier,text,promoted in data["links"]:
+                if not same_site(url):
+                    continue
+                key = WorkKey(platform,identifier or url.split("#")[0])
+                page.append(Listing(key,text,url,promoted=promoted or "外部推广" in text,
+                                    load_detail=partial(load,key,url)))
+            seen.add(cursor)
+            cursor = data.get("next")
+            if cursor and not same_site(cursor):
+                cursor = None
+            return page
+        try:
+            yield fetch
+        finally:
+            if args.dev:
+                evidence = {name:[asdict(o) for o in driver.operations] for name,driver in drivers.items()}
+                (service.task.directory/"operations.json").write_text(json.dumps(evidence))
+
+
 def command(service, line):
     from .task_state import WorkKey
     name, _, value = line.strip().partition(" ")
@@ -66,11 +273,26 @@ async def serve(args, pipe, setup):
     from .observability import TaskTrace
     cfg = load_config()
     factory = getattr(args, "source_factory", None)
+    if getattr(args,"browser_url",None):
+        from .browser_session import AccessRestricted
+        class BrowserService(Intervention):
+            async def _collect(self,*a,**kw):
+                try:
+                    return await super()._collect(*a,**kw)
+                except AccessRestricted:
+                    self._activity("collector","restricted",platform=args.platform[0])
+                    return "access_restricted"
+                except InterruptedError:
+                    if not self.stopping:
+                        raise
+                    return "terminated"
+        Intervention = BrowserService
+        factory = partial(browser_pages,args)
     source = None if factory else feed(args.feed)
     task = TaskState.create(args.root,args.requirement,args.limit)
     trace = TaskTrace(task.task_id,cfg.langsmith,module_id="B16") if cfg.langsmith.tracing else None
     calls = []
-    service = Intervention.create(task,cfg,backend=args.backend,trace=trace,
+    service = Intervention.create(task,cfg,backend="opencli" if args.backend=="hybrid" else args.backend,trace=trace,
                                   on_call=calls.append if args.dev else None)
 
     # Collection and review can commit several events without yielding the service loop.
@@ -117,7 +339,11 @@ async def serve(args, pipe, setup):
                 return
             received = time.time_ns()
             try:
-                if line.strip()=="export":
+                if line.strip()=="resume" and hasattr(service,"browser"):
+                    if not service.query()["waiting"] or await service.browser.resume():
+                        raise RuntimeError("仍需人工验证")
+                    reply = command(service,line)
+                elif line.strip()=="export":
                     target = task.directory/f"stage-{seq}.html"
                     reply = {"path":str(await asyncio.to_thread(export,task,target))}
                 else:
@@ -179,19 +405,33 @@ def display(row, machine):
 
 def main(argv=None, *, worker_setup=None, source_factory=None):
     """A trusted pilot launcher may supply a picklable async context manager factory."""
-    parser = argparse.ArgumentParser(description="模拟信息流任务。运行中可输入 status、budget、revise、resume、export、stop")
+    parser = argparse.ArgumentParser(description="已授权浏览器或 JSON 信息流任务。运行中可输入 status、budget、revise、resume、export、stop")
     parser.add_argument("requirement")
     parser.add_argument("--limit",type=int,required=True)
     if source_factory is None:
-        parser.add_argument("--feed",type=Path,required=True,help="已授权 JSON 页面数组")
+        source = parser.add_mutually_exclusive_group(required=True)
+        source.add_argument("--feed",type=Path,help="已授权 JSON 页面数组")
+        source.add_argument("--browser-url",help="授权列表页，支持 main 下的作品链接和 rel=next")
+    parser.add_argument("--hybrid-first",choices=("opencli","browser-use"),default="opencli")
+    parser.add_argument("--login-cookie",help="混用交接核对的登录 Cookie 名，不传值")
     parser.add_argument("--platform",action="append",default=[])
-    parser.add_argument("--backend",choices=("browser-use","opencli"),default="browser-use")
+    parser.add_argument("--backend",choices=("browser-use","opencli","hybrid"),default="browser-use")
     parser.add_argument("--root",type=Path,default=Path("tasks"))
     parser.add_argument("--dev",action="store_true")
     parser.add_argument("--json",action="store_true")
     args = parser.parse_args(argv)
     args.source_factory = source_factory
-    if args.limit<0 or (source_factory is None and not args.feed.is_file()):
+    if getattr(args,"browser_url",None) is not None:
+        p = urlsplit(args.browser_url)
+        if p.scheme not in ("https","http") or not p.hostname or p.username is not None:
+            parser.error("需要无凭据的 HTTP(S) 列表 URL")
+        if not args.platform:
+            args.platform = [p.hostname]
+        if len(args.platform)!=1:
+            parser.error("浏览器入口每次只处理一个平台")
+    elif args.backend=="hybrid":
+        parser.error("混用需要 --browser-url")
+    if args.limit<0 or (source_factory is None and args.feed and not args.feed.is_file()):
         parser.error("请指定非负浏览额度和有效的模拟信息流文件")
     ctx = mp.get_context("spawn")
     client,server = ctx.Pipe()
