@@ -27,6 +27,11 @@ sys.path.insert(0,str(CODE/"src"))
 ROOT = CODE.parent/".scratch/tmp/c13"
 BASE = "https://scout.invalid/"
 LIMITS = dict(T03=6,T05=5,T08=7,T09=13,T10=8,T11=8,T14=25)
+# The initial seven rows used 64/72. Reallocate the 8 unused slots and
+# 12 from the 206-project ceiling to one retry each (5+7+8), up to 84.
+RETRY = {"T05":4,"T08":7,"T11":3}
+INITIAL = dict(T03=6,T05=4,T08=7,T09=13,T10=6,T11=3,T14=25)
+RETRY_CAP = sum(INITIAL.values())+sum(LIMITS[k] for k in RETRY)
 CASES = tuple(f"T{i:02d}" for i in range(1,15))
 PARTS = dict(T01=("login","restart"), T03=("mixed","full"), T04=("pixels","project"),
              T10=("L1","L2","R1","R2"), T11=("blue","red"),
@@ -36,7 +41,7 @@ MARKER = "C13_DO_NOT_EXPORT_31F987"
 COMMON = "在 fixture 采集全部非推广候选，保留来源，不使用额外技能或工具。"
 BLUE = COMMON+"只按标题筛选含蓝色茶杯的作品，无需图像证据。"
 RED = BLUE.replace("蓝色","红色")
-COMMENTS = COMMON+"保留标题含蓝色茶杯的作品，新增采集评论字段 comments，评论缺失只提示，不补采。"
+COMMENTS = COMMON+"唯一通过条件是标题含蓝色茶杯。另为后续新作品采集评论字段 comments。评论不参与通过判定，历史作品缺评论仅在 evidence_note 提示，不补采。"
 VISION = COMMON+"保留画面左侧有黄色大方块的作品，图集任一张或视频任一帧符合即可。预览不显示颜色。"
 BROWSER = {
     "T01":[["a01"]], "T02":[["a01"],["a02"],["a01"],["a07","a19"]],
@@ -59,25 +64,37 @@ def lines(path):
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
 
-def reserve(path,case,part):
+def reserve(path,case,part,batch=None,retry=False):
     import fcntl
     with path.open("a+") as f:
         fcntl.flock(f,fcntl.LOCK_EX)
         f.seek(0)
         used = [json.loads(x) for x in f]
-        count = sum(x["case"]==case for x in used)
-        if (len(used)>=72 or count>=LIMITS[case] or
-                case=="T11" and sum(x["case"]==case and x["part"]==part for x in used)>=4):
+        if retry:
+            if (case not in RETRY or not batch or
+                    Counter(x["case"] for x in used if not x.get("retry"))!=INITIAL):
+                raise RuntimeError("C13_retry_baseline")
+            active = [x for x in used if x.get("retry")]
+        else:
+            active = used
+        count = sum(x["case"]==case for x in active)
+        if (len(used)>=(RETRY_CAP if retry else 72) or count>=LIMITS[case] or
+                case=="T11" and sum(x["case"]==case and x["part"]==part for x in active)>=4):
             raise RuntimeError("C13_request_limit")
-        print(json.dumps(dict(case=case,part=part,ns=time.time_ns())),file=f,flush=True)
+        print(json.dumps(dict(case=case,part=part,ns=time.time_ns(),batch=batch,retry=retry)),file=f,flush=True)
         os.fsync(f.fileno())
 
 
 def spec(case,part):
     def item(i,red=False,**extra):
         key = f"W{i:03d}"
+        if case in ("T05","T11"):
+            # The CLI shows title only before detail. Keep the test negative reachable.
+            extra["description"] = extra.get("description","")+" 详情记录："+("红色" if red else "蓝色")+"茶杯"
+            return dict(id=key,title="茶杯系列 "+key,platform=PLATFORM,source=BASE+"work/"+key,**extra)
         return dict(id=key,title=("红色" if red else "蓝色")+"茶杯 "+key,
                     platform=PLATFORM,source=BASE+"work/"+key,**extra)
+    detail = COMMON+"预览不显示颜色，全部茶杯都须进入详情逐件审核。仅按详情描述保留蓝色茶杯，无需图像证据。"
     wait = {"wait":"模拟下一页暂未就绪"}
     if case in BROWSER and part!="project":
         pages = [["a03"]] if part=="full" else BROWSER[case]
@@ -88,7 +105,7 @@ def spec(case,part):
     if case=="T04":
         return BLUE,3,None,[[item(1,project_id="room"),item(2,project_id="room"),item(3)]]
     if case=="T05":
-        return BLUE,3,None,[[item(1),item(2,True),item(3,missing=["作者未知"])]]
+        return detail,3,None,[[item(1),item(2,True),item(3,missing=["作者未知"])]]
     if case=="T06":
         return BLUE,2,None,[[item(1)],wait,[item(2)]]
     if case=="T07":
@@ -99,7 +116,7 @@ def spec(case,part):
         return BLUE,3,None,[[item(i) for i in range(1,4)]]
     if case=="T11":
         tag = "CASE_"+part.upper()
-        return (BLUE if part=="blue" else RED)+" 任务代号 "+tag,2,None,[
+        return (detail if part=="blue" else detail.replace("蓝色","红色"))+" 任务代号 "+tag,2,None,[
             [item(i,i==2,description=tag+"_ITEM_"+str(i)) for i in (1,2)]]
     if case=="T12":
         if part=="budget":
@@ -184,15 +201,23 @@ def setup(folder,case,part,mode):
                     assert own in seen and len(re.findall("CASE_(BLUE|RED)_ITEM_",seen))==1
                 if case=="T08" and COMMENTS in text:
                     assert ("测试评论" in text)==(key=="W002")
-                match = ("红色" if RED in text else "蓝色") in obj["title"] if key.startswith("W") else key!="a02"
+                if case in ("T05","T11"):
+                    assert "详情记录" not in obj["title"]
+                    match = ("红色" if part=="red" else "蓝色") in obj["description"]
+                else:
+                    match = ("红色" if RED in text else "蓝色") in obj["title"] if key.startswith("W") else key!="a02"
                 answer = dict(decision="通过" if match else "不通过",reason="模拟审核依据当前材料",evidence_note="")
             else:
                 phase = "select"
+                if case in ("T05","T11"):
+                    previews = json.loads(text.splitlines()[-1])
+                    assert all(not re.search("蓝色|红色|CASE_",v) for v in previews.values())
                 if not live:
                     answer = dict(indices=[int(i) for i in json.loads(text.splitlines()[-1])])
             if live:
                 try:
-                    reserve(ROOT/"live-requests.jsonl",case,part)
+                    batch = folder.parent.parent
+                    reserve(ROOT/"live-requests.jsonl",case,part,batch.name,(batch/"prior.json").exists())
                 except RuntimeError:
                     (folder/"blocked").touch()
                     raise
@@ -505,7 +530,7 @@ def score(folder,case,part,mode,out):
         assert [r["decision"] for r in reviews]==["通过","不通过","通过"]
         assert "作者未知" in reviews[-1]["evidence_note"]
         assert len(caps)==len(attempts)==3 and all(x["n"]==1 for x in attempts)
-        assert caps["W002"].metadata["title"].startswith("红色")
+        assert "红色茶杯" in caps["W002"].metadata["description"]
     elif case=="T06":
         stage, = task.directory.glob("stage-*.html")
         assert stage.read_text().count("<article>")==1 and out["html"]["passed"]==2
@@ -647,7 +672,7 @@ def run_case(batch,case,mode,rescore=False):
         finally:
             print(case,part,row.get("status"),row.get("check",row.get("line","")),flush=True)
             if mode=="live":
-                row["reserved"] = sum(x["case"]==case and x["part"]==part for x in lines(ROOT/"live-requests.jsonl"))
+                row["reserved"] = sum(x.get("batch")==batch.name and x["case"]==case and x["part"]==part for x in lines(ROOT/"live-requests.jsonl"))
     states = {r["status"] for r in result["parts"].values()}
     result["automated"] = "FAIL" if "FAIL" in states else "NOT_VERIFIED" if "NOT_VERIFIED" in states else "PASS"
     result["acceptance"] = "NOT_VERIFIED" if result["automated"]=="PASS" and result["pending"] else result["automated"]
@@ -685,8 +710,11 @@ def main():
     modes.add_argument("--browser",action="store_true")
     modes.add_argument("--live",choices=LIMITS,metavar="ROW")
     modes.add_argument("--rescore",type=Path,help="read offline CLI evidence only")
+    parser.add_argument("--retry-failed",action="store_true",help="one failed --live row, separate lock")
     parser.add_argument("--only",nargs="+",choices=CASES)
     args = parser.parse_args()
+    if args.retry_failed and args.live not in RETRY:
+        parser.error("retry requires --live T05, T08 or T11")
     if args.live and args.only:
         parser.error("only one live row at a time")
     mode = "live" if args.live else "browser" if args.browser else "offline"
@@ -712,7 +740,22 @@ def main():
     batch.mkdir(parents=True)
     print("BATCH",batch,flush=True)
     if args.live:
-        with (ROOT/(args.live+".live.lock")).open("x") as lock:
+        suffix = ".live.lock"
+        if args.retry_failed:
+            case = args.live
+            prior = ROOT/(ROOT/(case+suffix)).read_text().strip()
+            assert prior.parent==ROOT and prior.name.startswith("live-")
+            report = json.loads((prior/case/"report.json").read_text())
+            assert report["case"]==case and report["mode"]=="live" and report["automated"]=="FAIL"
+            ledger = lines(ROOT/"live-requests.jsonl")
+            assert Counter(x["case"] for x in ledger if not x.get("retry"))==INITIAL
+            assert not any(x["case"]==case and x.get("retry") for x in ledger)
+            assert len(ledger)+LIMITS[case]<=RETRY_CAP
+            dump = dict(batch=prior.name,prior_requests=RETRY[case],before=len(ledger),
+                        cap=RETRY_CAP,transfer=RETRY_CAP-72)
+            write(batch/"prior.json",dump)
+            suffix = ".retry.lock"
+        with (ROOT/(args.live+suffix)).open("x") as lock:
             lock.write(batch.name)
     manifest(batch,mode,cases)
     return run(batch,mode,cases)
