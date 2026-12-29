@@ -18,14 +18,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-import c07
-from c07 import BASE, SITE, CODE, c05, c01, TaskState, WorkStore
+import c05
+from c05 import CODE, c01
+from dev_platformsearcher.task_state import TaskState
+from dev_platformsearcher.work_store import WorkStore
+BASE = "https://scout.invalid/"
+SITE = CODE/"fixtures/browser-pilot/site"
 from dev_platformsearcher import cli
 from dev_platformsearcher.browser_session import BrowserSession
-from dev_platformsearcher.browser_use_executor import BrowserUseExecutor
-from dev_platformsearcher.opencli_executor import OpenCLIExecutor
-from dev_platformsearcher.workflow import Events
-from dev_platformsearcher.review_replanning import ReviewRecovery
 
 ROOT = CODE.parent/".scratch/tmp/c11"
 GROUPS = ("opencli","browser-use","opencli-browser-use","browser-use-opencli")
@@ -185,6 +185,8 @@ class Context:
 
 
 def replay():
+    from dev_platformsearcher.browser_use_executor import BrowserUseExecutor
+    from dev_platformsearcher.opencli_executor import OpenCLIExecutor
     async def dispatch(driver,args):
         if args[0]=="bind":
             driver.page = next(p for p in driver.session._context.pages if p.slot==args[2])
@@ -323,6 +325,8 @@ def setup(root,mode,case,manual):
     if case.startswith("L"):
         # Hold only the first completed review before advancing the queue.
         # The second review must actually start and finish during WAITING_FOR_USER.
+        from dev_platformsearcher.workflow import Events
+        from dev_platformsearcher.review_replanning import ReviewRecovery
         waiting = asyncio.Event()
         emit = Events._append
         review = ReviewRecovery.review
@@ -629,6 +633,7 @@ def main():
         if args.expand:
             parser.error("live L1 only")
         c01.setup(SimpleNamespace(offline=False,readback=False))
+    import c07
     cmd, display = c07.display_command(mode,[sys.executable,"-B",str(Path(__file__).resolve()),*sys.argv[1:]])
     if display=="xvfb":
         os.execvp(cmd[0],cmd)

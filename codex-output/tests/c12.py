@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import statistics
 import subprocess
@@ -50,6 +51,17 @@ def rows(path):
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
 
+def protocol(batch):
+    return json.loads((batch/"manifest.json").read_text()).get("protocol","v1")
+
+
+def ledger_path(batch, live):
+    if not live:
+        return batch/"simulated.jsonl"
+    version = protocol(batch)
+    return ROOT/{"v1":"live-requests.jsonl","v2":"live-requests-v2.jsonl","v3":"live-requests-v3.jsonl"}[version]
+
+
 def reserve(path, name, pair, cap, batch=None):
     """Charge before transport, including failed sends. A crash cannot restore quota."""
     import fcntl
@@ -59,7 +71,7 @@ def reserve(path, name, pair, cap, batch=None):
         used = [json.loads(line) for line in ledger]
         # One charged planning failure before the intact 34-request first pair.
         # Reallocate one unused C11 request (26/32); later pairs stay at 34 each.
-        extra = int(bool(used) and used[0].get("ns")==1798466004831386354
+        extra = int(path.name not in ("live-requests-v2.jsonl","live-requests-v3.jsonl") and bool(used) and used[0].get("ns")==1798466004831386354
                     and used[0]["name"]=="1-stable-single" and used[0]["pair"]==1)
         if (pair not in (1,2,3) or len(used)>=102+extra or
                 sum(x["pair"]==pair for x in used)>=34+(extra if pair==1 else 0) or
@@ -92,7 +104,7 @@ class Endpoint:
             raise RuntimeError("model_or_tools_not_matched")
         with self.lock:
             try:
-                reserve(ROOT/"live-requests.jsonl" if self.live else self.root.parent/"simulated.jsonl",
+                reserve(ledger_path(self.root.parent,self.live),
                         self.root.name,int(self.pair),CAP[self.task],self.root.parent.name)
             except RuntimeError:
                 (self.root/"blocked").touch()
@@ -228,9 +240,7 @@ def single_service(base):
 
 def setup(root,live,scenario,arm):
     import c11
-    from langchain_openai import ChatOpenAI
-    from dev_platformsearcher import cli, intervention, models
-    from dev_platformsearcher.work_store import WorkStore
+    from dev_platformsearcher import cli
     stack = c11.STACK
     def override(obj,name,new):
         stack.enter_context(patch.object(obj,name,new))
@@ -240,6 +250,18 @@ def setup(root,live,scenario,arm):
     override(c11,"samples",lambda case:PAGES)
     c11.setup(root,"live" if live else "offline",scenario,False)
     os.environ["MPS_BROWSER_PROFILE"] = "c12-"+uuid4().hex
+    # Install model hooks in the same worker thread as production graph construction.
+    create = cli._build_service
+    def configured(*args):
+        _install_hooks(root,scenario,arm,override)
+        return create(*args)
+    override(cli,"_build_service",configured)
+
+
+def _install_hooks(root,scenario,arm,override):
+    from dev_platformsearcher import cli, intervention, models
+    from dev_platformsearcher.work_store import WorkStore
+    from langchain_openai import ChatOpenAI
     from dev_platformsearcher import task_planning as planning
     hint = ('\n本实验严格返回七字段 JSON。platforms=["fixture"]，queries 为非空中文搜索短语数组，'
             'exclude 必须原样填 ["外部推广"]，禁止英文翻译、同义替换和添加条件。'
@@ -507,7 +529,7 @@ def score(root,r,events):
 def one(batch,scenario,arm,pair,live):
     root = batch/f"{pair}-{scenario}-{arm}"
     root.mkdir()
-    report = dict(pair=pair,scenario=scenario,arm=arm,live=live,result="NOT_VERIFIED")
+    report = dict(protocol=protocol(batch),pair=pair,scenario=scenario,arm=arm,live=live,result="NOT_VERIFIED")
     try:
         events = execute(root,live,report)
         score(root,report,events)
@@ -517,11 +539,18 @@ def one(batch,scenario,arm,pair,live):
         report["error"] = type(e).__name__
         raise
     finally:
-        ledger = ROOT/"live-requests.jsonl" if live else batch/"simulated.jsonl"
+        ledger = ledger_path(batch,live)
         report["reserved"] = sum(x["name"]==root.name and x.get("batch")==batch.name for x in rows(ledger))
         dump(root/"report.json",report)
         record(batch/"rounds.jsonl",**report)
         print(root.name,report["result"],report.get("thresholds"),report["reserved"],flush=True)
+
+
+def has_note(value):
+    # Only discard whole boilerplate statements. A specific limitation must survive.
+    text = re.sub(r"[\s。！!，,；;：:、.]+","",value)
+    return bool(text) and not re.fullmatch(
+        r"(?:无(?:提示|证据提示)?|(?:仅)?(?:依据|根据|基于)(?:所)?(?:提供的)?(?:图片|图像|画面)(?:进行|作出)?(?:判定|判断))",text)
 
 
 def compare(a,b):
@@ -529,7 +558,8 @@ def compare(a,b):
     checks = {k:a[k]==b[k] for k in ("assets","labels","network","decisions","options")}
     checks["evidence"] = a["inputs"]["review"]==b["inputs"]["review"]
     checks["gold"] = not a["mismatches"] and not b["mismatches"]
-    checks["notes"] = all(bool(a["notes"][k]["evidence_note"])==bool(b["notes"][k]["evidence_note"])
+    present = has_note if a.get("protocol") in ("v2","v3") else bool
+    checks["notes"] = all(present(a["notes"][k]["evidence_note"])==present(b["notes"][k]["evidence_note"])
                           for k in a["notes"])
     equal = all(checks.values())
     result = dict(pair=a["pair"],scenario=a["scenario"],equal=equal,checks=checks,
@@ -545,6 +575,8 @@ def summary(batch,previous):
     runs = rows(batch/"rounds.jsonl")
     if previous:
         runs = rows(previous/"rounds.jsonl")+runs
+    version = protocol(batch)
+    assert all(r.get("protocol","v1")==version for r in runs)
     pairs = []
     def stats(v):
         return dict(n=len(v),mean=statistics.mean(v),median=statistics.median(v),min=min(v),max=max(v),
@@ -577,7 +609,7 @@ def summary(batch,previous):
                     stat = metrics[f"{scenario}-{arm}-{key}"] = stats(values)
                     if key=="total" and stat["stdev"] and stat["stdev"]/stat["mean"]>.2:
                         alerts.append(scenario+" "+arm+" CV>20%")
-    info = dict(backend="browser-use",conditional=True,pairs=pairs,rounds=len(runs),
+    info = dict(protocol=version,backend="browser-use",conditional=True,pairs=pairs,rounds=len(runs),
                 equal_pairs=sum(p["equal"] for p in pairs),statistics=metrics,alerts=alerts,
                 thresholds={k:[r.get("thresholds",{}).get(k) for r in runs] for k in ("start","first","change_response")},
                 reserved=sum(r["reserved"] for r in runs),real_requests=sum(r["reserved"] for r in runs if r["live"]))
@@ -616,11 +648,17 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--offline",action="store_true")
     mode.add_argument("--live",action="store_true")
+    versions = parser.add_mutually_exclusive_group()
+    for name in ("v2","v3"):
+        versions.add_argument("--"+name,action="store_const",dest="version",const=name,help="isolated 102-request protocol")
     step = parser.add_mutually_exclusive_group()
     step.add_argument("--first",action="store_true")
     step.add_argument("--retry-failed",action="store_true")
     step.add_argument("--remaining",type=Path)
     args = parser.parse_args()
+    version = args.version or "v1"
+    if args.version and args.retry_failed:
+        parser.error("legacy retry is v1 only")
     if args.retry_failed:
         args.first = True
     if args.live and not (args.first or args.remaining):
@@ -633,15 +671,21 @@ def main():
         if display=="xvfb":
             os.execvp(cmd[0],cmd)
     environment = manifest(args.live)
+    environment.update(protocol=version,prompt_version="visual-review-v3")
     if args.remaining:
         args.remaining = args.remaining.resolve()
-        before = json.loads((args.remaining/"manifest.json").read_text())
-        assert before["files"]==environment["files"] and before["python"]==environment["python"]
         assert args.remaining.parent==ROOT
+        if args.version and args.live:
+            assert (ROOT/f"{version}-first.lock").read_text().strip()==args.remaining.name
+        before = json.loads((args.remaining/"manifest.json").read_text())
+        assert before.get("protocol","v1")==version and before["live"]==args.live
+        assert before["files"]==environment["files"] and before["python"]==environment["python"]
         first = json.loads((args.remaining/"summary.json").read_text())
-        assert first["rounds"]==4 and first["equal_pairs"]==2 and first["reserved"]==34
+        assert first.get("protocol","v1")==version and first["rounds"]==4 and first["reserved"]==34
+        # Keep all completed versioned pairs, even if quality prevents a speed comparison.
+        assert len(first["pairs"])==2 and (args.version or first["equal_pairs"]==2)
         assert all(p["live"]==args.live and p["pair"]==1 for p in first["pairs"])
-    batch = ROOT/(("live-" if args.live else "offline-")+uuid4().hex)
+    batch = ROOT/((version+"-" if args.version else "")+("live-" if args.live else "offline-")+uuid4().hex)
     batch.mkdir()
     dump(batch/"manifest.json",environment)
     print("BATCH",batch,flush=True)
@@ -658,6 +702,11 @@ def main():
             record(batch/"simulated.jsonl",**charge)
     if args.live:
         key = "retry-first.lock" if args.retry_failed else "remaining.lock" if args.remaining else "first.lock"
+        if args.version:
+            key = version+"-"+key
+            prior = rows(ledger_path(batch,True))
+            assert len(prior)==(34 if args.remaining else 0)
+            assert all(r["pair"]==1 and r["batch"]==args.remaining.name for r in prior)
         with (ROOT/key).open("x") as lock:
             lock.write(batch.name)
     plan = (2,3) if args.remaining else (1,) if args.first else (1,2,3)

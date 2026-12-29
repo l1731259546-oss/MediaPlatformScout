@@ -4,12 +4,17 @@ import json
 import os
 import shutil
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
 from .config import BrowserConfig
-from .workflow import WaitingForUser
+
+
+@dataclass(frozen=True)
+class WaitingForUser:
+    reason: str
 
 
 class Access(StrEnum):

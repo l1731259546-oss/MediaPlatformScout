@@ -105,6 +105,10 @@ async def _target(page):
         await cdp.detach()
 
 
+def _driver_python(venv: Path, platform: str) -> Path:
+    return venv/("Scripts/python.exe" if platform=="win32" else "bin/python")
+
+
 class BrowserUseExecutor:
     """Use inside B18's async context. Start before creating the detail tab."""
 
@@ -115,7 +119,7 @@ class BrowserUseExecutor:
         if not self.platform:
             raise ValueError("缺少平台标识")
         self.landing, self.origin = landing, _origin(landing)
-        self.python = python or Path(__file__).resolve().parents[2]/"tools/browser-use/.venv/bin/python"
+        self.python = python or _driver_python(Path(__file__).resolve().parents[2]/"tools/browser-use/.venv", sys.platform)
         self.operations: list[Operation] = []
         self._lock = asyncio.Lock()
         self._process = self._tmp = None

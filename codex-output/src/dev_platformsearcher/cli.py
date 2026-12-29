@@ -123,9 +123,12 @@ def _package(key, view, full_video=False):
                 media=media, missing=missing)
 
 
+def _opencli_path(tools: Path, platform: str) -> Path:
+    return tools/"node_modules/.bin"/("opencli.cmd" if platform=="win32" else "opencli")
+
+
 @asynccontextmanager
 async def browser_pages(args, service, cfg):
-    from .browser_session import BrowserSession
     from .collection import Listing
     from .task_state import WorkKey
     from .workflow import WaitingForUser
@@ -137,17 +140,14 @@ async def browser_pages(args, service, cfg):
     hybrid = args.backend == "hybrid"
     options = dict(platform=platform, landing=landing, trace=service.trace)
     async with AsyncExitStack() as stack:
-        session = await stack.enter_async_context(BrowserSession(
-            cfg.browser, expose_cdp=args.backend!="opencli",
-            extension_dir=tools/"opencli-extension" if args.backend!="browser-use" else None))
-        service.browser = session
+        session = service.browser
         drivers = {}
         if args.backend != "browser-use":
             from .opencli_executor import OpenCLIExecutor
             class OpenDriver(_CaptureMedia, OpenCLIExecutor):
                 pass
             drivers["opencli"] = OpenDriver(session,service.store,**options,
-                                             executable=tools/"node_modules/.bin/opencli")
+                                             executable=_opencli_path(tools,sys.platform))
         if args.backend != "opencli":
             from .browser_use_executor import BrowserUseExecutor
             class UseDriver(_CaptureMedia, BrowserUseExecutor):
@@ -160,11 +160,9 @@ async def browser_pages(args, service, cfg):
                     return s._context
                 return next((c["value"] for c in await s._context.cookies(landing)
                              if c["name"] == args.login_cookie), None)
-            executor = await stack.enter_async_context(HybridExecutor(
+            executor = HybridExecutor(
                 drivers["opencli"],drivers["browser-use"],initial=args.hybrid_first,
-                login_probe=identity,trace=service.trace))
-        elif args.backend=="browser-use":
-            executor = await stack.enter_async_context(drivers[args.backend])
+                login_probe=identity,trace=service.trace)
         else:
             executor = drivers[args.backend]
 
@@ -200,8 +198,15 @@ async def browser_pages(args, service, cfg):
             return asyncio.run_coroutine_threadsafe(resolve(key,url,"video" in scope["media"]),loop).result()
 
         cursor, seen = args.browser_url, set()
+        initialized = False
         async def fetch(direction):
-            nonlocal cursor
+            nonlocal cursor, initialized
+            if not initialized:
+                # A revision can cancel a fetch, but must not cancel shared startup.
+                await asyncio.shield(service.browser_ready)
+                if hybrid or args.backend=="browser-use":
+                    await stack.enter_async_context(executor)
+                initialized = True
             if not cursor or cursor in seen:
                 return None
             if hybrid and executor.owner == args.hybrid_first and service.store.keys():
@@ -263,16 +268,10 @@ def command(service, line):
     raise ValueError("status | budget N/+N/-N | revise JSON | resume | stop")
 
 
-async def serve(args, pipe, setup):
-    if setup:
-        setup()
-    from .config import load_config
-    from .html_report import export, publish
+def _build_service(args, task, cfg, calls):
+    # This import loads the agent framework. Browser workers do it off the service loop.
     from .intervention import Intervention
-    from .task_state import TaskState
     from .observability import TaskTrace
-    cfg = load_config()
-    factory = getattr(args, "source_factory", None)
     if getattr(args,"browser_url",None):
         from .browser_session import AccessRestricted
         class BrowserService(Intervention):
@@ -287,14 +286,45 @@ async def serve(args, pipe, setup):
                         raise
                     return "terminated"
         Intervention = BrowserService
-        factory = partial(browser_pages,args)
-    source = None if factory else feed(args.feed)
-    task = TaskState.create(args.root,args.requirement,args.limit)
     trace = TaskTrace(task.task_id,cfg.langsmith,module_id="B16") if cfg.langsmith.tracing else None
-    calls = []
-    service = Intervention.create(task,cfg,backend="opencli" if args.backend=="hybrid" else args.backend,trace=trace,
-                                  on_call=calls.append if args.dev else None)
+    return Intervention.create(task,cfg,backend="opencli" if args.backend=="hybrid" else args.backend,
+                               trace=trace, on_call=calls.append if args.dev else None)
 
+
+async def serve(args, pipe, setup):
+    if setup:
+        setup()
+    from .config import load_config
+    from .task_state import TaskState
+    cfg = load_config()
+    task = TaskState.create(args.root,args.requirement,args.limit)
+    calls = []
+    async with AsyncExitStack() as sessions:
+        if getattr(args,"browser_url",None):
+            from .browser_session import BrowserSession
+            extension = Path(__file__).resolve().parents[2]/"tools/opencli-extension"
+            browser = BrowserSession(cfg.browser, expose_cdp=args.backend!="opencli",
+                extension_dir=extension if args.backend!="browser-use" else None)
+            # Keep Playwright on the service loop. Join startup before closing its stack,
+            # even when graph creation fails or the task ends before the first fetch.
+            async with asyncio.TaskGroup() as startup:
+                ready = startup.create_task(sessions.enter_async_context(browser))
+                service = await asyncio.to_thread(_build_service,args,task,cfg,calls)
+                service.browser, service.browser_ready = browser, ready
+                await _run_service(args,pipe,service,cfg,None,partial(browser_pages,args))
+        else:
+            factory = getattr(args,"source_factory",None)
+            source = None if factory else feed(args.feed)
+            service = _build_service(args,task,cfg,calls)
+            await _run_service(args,pipe,service,cfg,source,factory)
+    if args.dev:
+        pipe.send(dict(kind="usage",calls=[dict(id=str(c.run_id),role=c.role,
+                       duration_ms=round(c.duration_ms,2),total_tokens=c.total_tokens) for c in calls]))
+
+
+async def _run_service(args,pipe,service,cfg,source,factory):
+    from .html_report import export, publish
+    task, trace = service.task, service.trace
     # Collection and review can commit several events without yielding the service loop.
     # Keep the read cursor independent and serialize writes to the same connection.
     stop_reader = threading.Event()
@@ -359,9 +389,6 @@ async def serve(args, pipe, setup):
             run = group.create_task(service.run(source,platforms=args.platform))
             group.create_task(publish(task))
             group.create_task(controls(run))
-    if args.dev:
-        pipe.send(dict(kind="usage",calls=[dict(id=str(c.run_id),role=c.role,
-                       duration_ms=round(c.duration_ms,2),total_tokens=c.total_tokens) for c in calls]))
 
 
 def service_loop():

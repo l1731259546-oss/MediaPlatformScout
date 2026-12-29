@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 
+from .browser_session import WaitingForUser
 from .collection import Exploration, Listing
 from .collector import create_collector
 from .config import RuntimeConfig
@@ -75,11 +76,6 @@ class Events:
                 after = event.sequence
                 if event.kind == "finished":
                     return
-
-
-@dataclass(frozen=True)
-class WaitingForUser:
-    reason: str
 
 
 # A source returns None only when exploration has ended. It owns its browser cursor.
