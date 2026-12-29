@@ -1,0 +1,211 @@
+"""Offline HTTP -> real CLI worker -> SQLite / HTML. No real browser or model."""
+import io
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import socketserver
+import sys
+import threading
+import time
+from http.client import HTTPConnection, HTTPResponse
+from unittest.mock import patch
+from uuid import uuid4
+
+import c06
+from dev_platformsearcher import web_frontend as web
+
+ROOT = c06.TMP.parent/"web_frontend"
+PNG = c06.c05.CODE/"fixtures/browser-pilot/site/a/a01.png"
+
+
+def offline():
+    c06.setup(False,12)
+    from dev_platformsearcher.work_store import WorkStore, MediaInput
+    original = WorkStore.save
+    def save(store,key,*args,**kwargs):
+        if key.work_id=="1":
+            kwargs["media"]=[MediaInput("image","image/png",PNG.read_bytes())]
+        return original(store,key,*args,**kwargs)
+    c06.PATCHES.enter_context(patch.object(WorkStore,"save",save))
+
+
+class Stream:
+    def __init__(self,payload):
+        self.reader = io.BytesIO(payload)
+        self.data = bytearray()
+        self.done = threading.Event()
+
+    def makefile(self,*_):
+        return self.reader
+
+    def sendall(self,chunk):
+        self.data.extend(chunk)
+
+    def shutdown(self,*_):
+        pass
+
+    def close(self):
+        self.done.set()
+
+
+class PipeServer(web.ThreadingHTTPServer):
+    """Same HTTP loop and handler, replacing only forbidden TCP transport in sandboxes."""
+    def __init__(self,addr,handler):
+        socketserver.BaseServer.__init__(self,addr,handler)
+        reader,writer = os.pipe()
+        self.socket = os.fdopen(reader,"rb",0)
+        self.writer = os.fdopen(writer,"wb",0)
+        self.pending = queue.Queue()
+        self.server_port = 8765
+
+    def get_request(self):
+        self.socket.read(1)
+        return self.pending.get(),(web.HOST,12345)
+
+    def server_close(self):
+        self.writer.close()
+        super().server_close()
+
+
+def backend_checks():
+    for flags,backend,initial in [
+        ([], "opencli", None),
+        (["--backend","browser-use"],"browser-use",None),
+        (["--backend","hybrid"],"hybrid","opencli"),
+        (["--backend","hybrid","--hybrid-first","browser-use"],"hybrid","browser-use"),
+    ]:
+        with patch.object(sys,"argv",["web",*flags]), patch.object(web,"serve") as serve:
+            web.main()
+        app=serve.call_args.args[0]
+        assert app.args[app.args.index("--backend")+1]==backend
+        if initial:
+            assert app.args[app.args.index("--hybrid-first")+1]==initial
+            app.apply(dict(kind="handoff",data=dict(source=initial,target="opencli" if initial=="browser-use" else "browser-use",outcome="success")))
+        else:
+            assert "--hybrid-first" not in app.args
+        state=json.loads(app.snapshot())
+        assert state["backend"]==backend and state["hybrid_first"]==initial
+        if initial:
+            assert state["handoff"]["outcome"]=="success"
+    print("PASS backend routing 4/4",flush=True)
+
+
+def run():
+    backend_checks()
+    root = ROOT/uuid4().hex
+    root.mkdir(parents=True)
+    feed = root/"feed.json"
+    def item(i,color):
+        return dict(id=str(i),title=color+"茶杯",platform="Pinterest",
+                    source=f"https://example.invalid/{i}")
+    feed.write_text(json.dumps([[item(1,"蓝色")],{"wait":"人工验证"},
+                                [item(2,"红色")],{"wait":"再次确认"}]))
+    app = web.Console(root,["--feed",str(feed)],[sys.executable,"-B",str(Path(__file__).resolve()),"--child"])
+    try:
+        server = web.ThreadingHTTPServer((web.HOST,0),web.Handler)
+        transport = "tcp-loopback"
+    except PermissionError:
+        server = PipeServer((web.HOST,0),web.Handler)
+        transport = "pipe-http"
+    print("BATCH",root,transport,flush=True)
+    server.app = app
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever,daemon=True)
+    thread.start()
+    token = ""
+    def request(path,data=None,code=200,**headers):
+        method = "POST" if data is not None else "GET"
+        body = json.dumps(data).encode() if data is not None else b""
+        h = {"Host":f"127.0.0.1:{port}","Content-Length":str(len(body)),
+             "Content-Type":"application/json","X-Scout":token,**headers}
+        if transport=="tcp-loopback":
+            conn = HTTPConnection(web.HOST,port,timeout=5)
+            conn.request(method,path,body,h)
+            response = conn.getresponse()
+        else:
+            lines = [f"{method} {path} HTTP/1.1",*(f"{k}: {v}" for k,v in h.items()),"",""]
+            worker = Stream("\r\n".join(lines).encode()+body)
+            server.pending.put(worker)
+            server.writer.write(b'1')
+            assert worker.done.wait(5)
+            response = HTTPResponse(Stream(worker.data))
+            response.begin()
+        with response:
+            result=response.read()
+            assert response.status==code,(path,response.status,code)
+        if transport=="tcp-loopback":
+            conn.close()
+        return result
+
+    def wait(predicate):
+        end = time.monotonic()+90
+        while time.monotonic()<end:
+            s=json.loads(request("/api/state"))
+            assert s["phase"]!="failed",s
+            if predicate(s):
+                return s
+            time.sleep(.1)
+        raise AssertionError(s)
+
+    task=""
+    def send(action,code=202,**kw):
+        request("/api/command",dict(action=action,task_id=task,**kw),code)
+    try:
+        page=request("/").decode()
+        assert all(word in page for word in ("开始采集","改需求","预算 +1","检查并继续","导出阶段页",
+                                           "终止","作品信息流","/api/state","/api/command"))
+        request("/api/command",{},403)
+        token=re.search("'X-Scout':'([a-f0-9]+)'",page)[1]
+        request("/api/state",code=403,Host="example.invalid")
+        request("/api/command",{},403,Origin="https://example.invalid")
+        send("start",400,requirement="  ",limit=2)
+        send("start",requirement=c06.V1,limit=2)
+        send("start",409,requirement=c06.V1,limit=2)
+        s=wait(lambda s:s["waiting"] and len(s["reviews"])==1)
+        assert s["used"]==1 and s["reviews"][0]["decision"]=="通过"
+        assert set(s["agents"])=={"collector","orchestrator","reviewer"}
+        send("budget",409)  # stale task id
+        task=s["task_id"]
+        base="/task/"+task+"/"
+        request(base+"task.sqlite3",code=404)
+        assert request(base+s["reviews"][0]["image"])==PNG.read_bytes()
+        send("status")
+        wait(lambda s:"已保存" in s["message"])
+        send("budget")
+        wait(lambda s:s["limit"]==3)
+        send("export")
+        stage=wait(lambda s:s.get("stage") in s["reports"] and "live.html" in s["reports"])
+        assert "蓝色茶杯" in request(base+stage["stage"]).decode()
+        assert b"<html" in request(base+"live.html")
+        send("revise",requirement=c06.V2)
+        s=wait(lambda s:s["version"]==2 and len(s["reviews"])==1 and s["waiting"])
+        card=s["reviews"][0]
+        assert s["used"]==1 and card["decision"]=="不通过" and card["reason"] and card["image"]
+        assert s["requirement"]==c06.V2
+        send("resume")
+        s=wait(lambda s:s["waiting"]=="再次确认" and len(s["reviews"])==2)
+        assert s["reviews"][0]["decision"]=="通过" and s["used"]==2
+        send("stop")
+        done=wait(lambda s:not s["busy"])
+        assert done["message"]=="terminated" and "final.html" in done["reports"]
+        final=request(base+"final.html").decode()
+        assert "红色茶杯" in final and "蓝色茶杯" not in final
+        send("resume",409)
+        report=dict(result="PASS",transport=transport,task_id=task,model_requests=0,
+                    langsmith=False,actions=["start","status","budget","export","revise","resume","stop"])
+        (root/"report.json").write_text(json.dumps(report,indent=2))
+        print(report)
+    finally:
+        server.shutdown()
+        thread.join(5)
+        server.server_close()
+        app.close()
+
+
+if __name__=="__main__":
+    if sys.argv[1:2]==["--child"]:
+        from dev_platformsearcher.cli import main
+        sys.exit(main(sys.argv[2:],worker_setup=offline))
+    run()

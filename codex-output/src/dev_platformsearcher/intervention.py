@@ -6,7 +6,7 @@ from typing import Literal
 
 from .deduplication import deduplicate
 from .task_state import BudgetExhausted, WorkKey
-from .workflow import Event, PageSource, WaitingForUser, Workflow
+from .workflow import Event, PageSource, WaitingForUser, Workflow, error_detail
 
 
 @dataclass(frozen=True)
@@ -212,7 +212,7 @@ class Intervention(Workflow):
                     # A budget increase during drain may reopen collection.
         except BaseException as exc:
             self._emit("finished",reason="cancelled" if isinstance(exc,asyncio.CancelledError)
-                       else "failed",error=type(exc).__name__)
+                       else "failed",**error_detail(exc))
             raise
         finally:
             self._running = False
