@@ -9,6 +9,16 @@ allowed-tools: Bash(opencli:*), Read, Edit, Write
 Check existing site adapters first with `opencli list <query>`; inspect exact flags with
 `opencli browser <command> --help -f json`; run `opencli doctor` for connectivity checks.
 
+## Scout Pinterest guest browsing
+
+Let the session handle optional sign-in prompts once via a visible dialog close
+button, Escape or a blank backdrop. Continue only after the prompt disappears
+and a public Pin link or image card button is visible and unobstructed.
+Header Log in / Sign up buttons alone are not a login wall. If it persists, content stays
+hidden, login is mandatory or a challenge appears, report WAITING_FOR_USER.
+Never fill credentials, remove DOM elements, click through an overlay or solve
+CAPTCHA. Stop on explicit access restrictions without retries.
+
 ## Scope, envelope, and write safety
 
 Page commands require `--session <name>`. Reuse one session across a task; use separate

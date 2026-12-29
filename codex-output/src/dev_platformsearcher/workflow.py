@@ -20,6 +20,32 @@ from .task_state import TaskState
 from .work_store import WorkStore
 
 
+def error_detail(exc: BaseException) -> dict:
+    """Root-cause chain for the finished event; unwraps ExceptionGroups.
+
+    Messages are truncated and credential-looking assignments masked so the
+    event journal stays readable without leaking secrets.
+    """
+    import re
+    chain = []
+    seen = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(chain) < 8:
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup):
+            chain.append({"type": type(current).__name__,
+                          "message": f"{len(current.exceptions)} sub-exception(s)"})
+            current = current.exceptions[0] if current.exceptions else None
+            continue
+        message = re.sub(r"(?i)(api[_-]?key|token|password|secret|authorization)\s*[:=]\s*\S+",
+                         r"\1=***", str(current))[:500]
+        chain.append({"type": type(current).__name__, "message": message})
+        current = current.__cause__ or current.__context__
+    root = chain[-1] if chain else {"type": type(exc).__name__, "message": ""}
+    return {"error": root["type"], "error_message": root["message"],
+            "error_chain": chain}
+
+
 @dataclass(frozen=True)
 class Event:
     task_id: str
@@ -258,6 +284,6 @@ class Workflow:
                         await consumer
         except BaseException as exc:
             self._emit("finished", reason="cancelled" if isinstance(exc, asyncio.CancelledError)
-                       else "failed", error=type(exc).__name__)
+                       else "failed", **error_detail(exc))
             raise
         return self._emit("finished", reason="terminated" if self.stopping else reason)
