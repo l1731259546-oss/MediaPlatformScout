@@ -91,6 +91,133 @@ _MEDIA = """async () => {
 }"""
 
 
+# Use only visible rendered cards, never hidden links under a blocking surface.
+_PUBLIC_VIEW = r"""({site, detail, scroll, capture}) => {
+  const rect=e=>{
+    const r=e.getBoundingClientRect(), s=getComputedStyle(e);
+    const x=Math.max(0,Math.ceil(r.left)),y=Math.max(0,Math.ceil(r.top));
+    const width=Math.floor(Math.min(innerWidth,r.right))-x;
+    const height=Math.floor(Math.min(innerHeight,r.bottom))-y;
+    if(width<8 || height<8 || s.visibility!=='visible' || +s.opacity===0 ||
+       e.closest('[aria-hidden=true],[inert]')) return null;
+    return {x,y,width,height};
+  };
+  const any=q=>[...document.querySelectorAll(q)].some(rect);
+  if (/access denied|too many requests|just a moment|security verification|captcha|访问受限/i.test(document.title)
+      || any('iframe[src*="captcha" i],iframe[src*="challenge" i],[id*="captcha" i]'))
+    return {stop:'challenge_or_restriction'};
+  if (/^\/(login|signin|auth)(\/|$)/i.test(location.pathname) ||
+      any('input[type=password],dialog[open],[aria-modal=true]') ||
+      [...document.querySelectorAll('[role=dialog]')].some(e=>rect(e)&&/sign in|log in|sign up|登录/i.test(e.innerText)))
+    return {stop:'blocking_dialog'};
+  const scope=site==='commons' ? '#mw-content-text' : 'main,[role=main]';
+  const root=document.querySelector(scope)||document.body;
+  const imgs=[...root.querySelectorAll('img')];
+  const photo=src=>{
+    try {
+      const u=new URL(src);
+      return u.hostname==='images.unsplash.com' && /^\/photo-/.test(u.pathname) ? u.pathname : '';
+    } catch {return ''}
+  };
+  let lazy=null;
+  const stats={matched:0,loading:0,offscreen:0,small:0,covered:0,scrolled:false};
+  const candidates=[];
+  const sources=new Map();
+  for(const img of imgs){
+    if(detail && site==='unsplash'){
+      const id=photo(img.currentSrc)||photo(img.src);
+      if(img.closest('nav,footer,aside,[data-promoted=true],[data-ad]')) continue;
+      const link=img.closest('a[href]');
+      if(link && link.pathname.startsWith('/photos/') && link.pathname!==location.pathname) continue;
+      stats.matched++;
+      const box=img.getBoundingClientRect();
+      if(box.width<96 || box.height<96){stats.small++;continue}
+      if(!lazy || box.width*box.height>lazy.area) lazy={img,area:box.width*box.height};
+      if(!img.complete || img.naturalWidth<120){stats.loading++;continue}
+      const r=rect(img);
+      if(!r){stats.offscreen++;continue}
+      if(r.width<96 || r.height<96){stats.small++;continue}
+      const host=img.closest('figure,button,[role=button],a') || img.parentElement;
+      const frame=img.closest('figure') || host;
+      const clear=[[.5,.5],[.25,.35],[.75,.65]].every(([x,y])=>{
+        const h=document.elementFromPoint(r.x+r.width*x,r.y+r.height*y);
+        return h===img || (h && frame?.contains(h) && !h.closest('form,[role=dialog],[aria-modal=true]') &&
+          (h===host || h.contains(img) || h.parentElement===img.parentElement || h.closest('button[aria-label*="zoom" i]')));
+      });
+      if(!clear){stats.covered++;continue}
+      const item={url:location.href,rect:r,photo:id};
+      candidates.push(item);sources.set(item,img);
+      continue;
+    }
+    const r=rect(img);
+    if(!r || !img.complete || img.naturalWidth<120 || r.width<100 || r.height<80 ||
+       img.closest('header,footer,nav,[data-promoted=true],[data-ad],aside')) continue;
+    const a=img.closest('a[href]') || img.closest('figure,article')?.querySelector('a[href*="/photos/"],a[href*="/image/"]');
+    const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+    if(!hit || !(hit===img || a?.contains(hit) || (img.closest('figure')?.contains(hit) && !hit.closest('button,input,form')))) continue;
+    if(!detail){
+      if(!a || a.origin!==location.origin || a.relList.contains('sponsored') ||
+         img.closest('figure,article')?.querySelector('[aria-label*="Unsplash+" i],[title*="Unsplash+" i]')) continue;
+    }else{
+      if(r.width<180 || r.height<140) continue;
+      if(site==='commons' && !img.closest('#file,.fullImageLink')) continue;
+      if(site==='openverse' && a?.pathname?.startsWith('/image/') && a.pathname!==location.pathname) continue;
+    }
+    const item={url:detail?location.href:a.href,rect:r,title:img.alt||a?.innerText||''};
+    candidates.push(item);
+    sources.set(item,img);
+  }
+  if(scroll && !candidates.length && lazy){
+    lazy.img.scrollIntoView({block:'center',behavior:'instant'});
+    stats.scrolled=true;
+  }
+  let png=null;
+  if(detail && candidates.length){
+    candidates.sort((a,b)=>b.rect.width*b.rect.height-a.rect.width*a.rect.height);
+    const img=sources.get(candidates[0]);
+    if(capture && img.naturalWidth*img.naturalHeight<=16777216){
+      try{
+        const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;
+        c.getContext('2d').drawImage(img,0,0);
+        png=c.toDataURL('image/png').split(',')[1];
+      }catch{}
+    }
+  }
+  return {images:imgs.length,candidates,png,stats};
+}"""
+
+
+async def _unsplash(page, detail):
+    import base64
+    import re
+    params=dict(site="unsplash",detail=detail,scroll=detail)
+    original=page.url
+    for _ in range(40 if detail else 20):
+        data=await page.evaluate(_PUBLIC_VIEW,params)
+        if data.get("stop") or page.url!=original:
+            raise RuntimeError(data.get("stop") or "target_changed")
+        if data["stats"]["scrolled"]:
+            params["scroll"]=False
+        cards=data["candidates"]
+        if not detail:
+            links={c["url"]:c["title"] for c in cards if re.fullmatch(
+                r"https://unsplash.com/photos/[\w-]+/?",c["url"])}
+            if links:
+                return dict(links=[[u,"",t,False] for u,t in links.items()],next=None)
+        elif cards:
+            card=cards[0]
+            crop=await page.screenshot(clip=card["rect"],timeout=4000)
+            check=await page.evaluate(_PUBLIC_VIEW,dict(params,scroll=False,capture=True))
+            if check.get("stop") or page.url!=original:
+                raise RuntimeError(check.get("stop") or "target_changed")
+            if check["candidates"][:1]==[card]:
+                png=check["png"] or base64.b64encode(crop).decode()
+                return dict(media=[["image","image/png",png]],missing=[],
+                            video=False,title=await page.title())
+        await asyncio.sleep(.4)
+    raise RuntimeError("no_visible_detail" if detail else "no_visible_feed")
+
+
 class _CaptureMedia:
     """Extract rendered materials while the detail target is still owned."""
     async def _step(self, tab, *args):
@@ -101,6 +228,8 @@ class _CaptureMedia:
                 if page.url != self.detail_url:
                     raise RuntimeError("detail_target_changed")
                 async with asyncio.timeout(25):
+                    if urlsplit(page.url).hostname=="unsplash.com":
+                        return await _unsplash(page,True)
                     return await page.evaluate(_MEDIA)
             data = await self.session.perform(self.platform, tab, read)
             if isinstance(data, WaitingForUser):
@@ -147,6 +276,7 @@ async def browser_pages(args, service, cfg):
             class OpenDriver(_CaptureMedia, OpenCLIExecutor):
                 pass
             drivers["opencli"] = OpenDriver(session,service.store,**options,
+                                             session_navigation=origin.hostname=="unsplash.com",
                                              executable=_opencli_path(tools,sys.platform))
         if args.backend != "opencli":
             from .browser_use_executor import BrowserUseExecutor
@@ -197,6 +327,13 @@ async def browser_pages(args, service, cfg):
             scope = json.loads(instruction.rsplit("\n",1)[-1])
             return asyncio.run_coroutine_threadsafe(resolve(key,url,"video" in scope["media"]),loop).result()
 
+        async def transfer():
+            target = "browser-use" if executor.owner=="opencli" else "opencli"
+            try:
+                return await executor.handoff(target)
+            finally:
+                service._emit("handoff",**asdict(executor.transfers[-1]))
+
         cursor, seen = args.browser_url, set()
         initialized = False
         async def fetch(direction):
@@ -210,11 +347,7 @@ async def browser_pages(args, service, cfg):
             if not cursor or cursor in seen:
                 return None
             if hybrid and executor.owner == args.hybrid_first and service.store.keys():
-                target = "browser-use" if executor.owner=="opencli" else "opencli"
-                try:
-                    notice = await executor.handoff(target)
-                finally:
-                    service._emit("handoff",**asdict(executor.transfers[-1]))
+                notice = await transfer()
                 if isinstance(notice,WaitingForUser):
                     return notice
             view = await executor.feed(cursor)
@@ -223,6 +356,8 @@ async def browser_pages(args, service, cfg):
             async def links(page):
                 if page.url != cursor:
                     raise RuntimeError("feed_target_changed")
+                if origin.hostname=="unsplash.com":
+                    return await _unsplash(page,False)
                 return await page.evaluate(_LINKS)
             data = await session.perform(platform,"feed",links)
             if isinstance(data,WaitingForUser):
@@ -234,6 +369,11 @@ async def browser_pages(args, service, cfg):
                 key = WorkKey(platform,identifier or url.split("#")[0])
                 page.append(Listing(key,text,url,promoted=promoted or "外部推广" in text,
                                     load_detail=partial(load,key,url)))
+            # Unsplash is single-page. Transfer the verified feed before detail work.
+            if hybrid and origin.hostname=="unsplash.com" and page and executor.owner==args.hybrid_first:
+                notice = await transfer()
+                if isinstance(notice,WaitingForUser):
+                    return notice
             seen.add(cursor)
             cursor = data.get("next")
             if cursor and not same_site(cursor):
@@ -404,9 +544,8 @@ def worker(args,pipe,setup):
         with asyncio.Runner(loop_factory=service_loop) as loop:
             loop.run(serve(args,pipe,setup))
     except Exception as exc:
-        while isinstance(exc,BaseExceptionGroup):
-            exc = exc.exceptions[0]
-        pipe.send(dict(kind="error",error=type(exc).__name__))
+        from .workflow import error_detail
+        pipe.send(dict(kind="error",**error_detail(exc)))
         raise SystemExit(1)
     finally:
         pipe.close()

@@ -47,7 +47,8 @@ class OpenCLIExecutor:
 
     def __init__(self, session: BrowserSession, store: WorkStore, *, platform: str,
                  landing: str, profile: str | None = None, executable="opencli", trace=None,
-                 instruction: str = ""):
+                 instruction: str = "", session_navigation: bool = False):
+        self.session_navigation = session_navigation
         self.session, self.store = session, store
         self.platform = platform.strip().casefold()
         if not self.platform or (profile is not None and (not profile.strip() or profile.startswith("-"))):
@@ -65,14 +66,16 @@ class OpenCLIExecutor:
         env = {k: os.environ[k] for k in ("HOME", "PATH", "SYSTEMROOT", "USERPROFILE",
                "LOCALAPPDATA", "TMPDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR") if k in os.environ}
         # Let the CLI report a handshake or command error before the outer watchdog.
-        env.update(OPENCLI_BROWSER_CONNECT_TIMEOUT="15", OPENCLI_BROWSER_COMMAND_TIMEOUT="20")
+        opening = args[0] == "open"
+        env.update(OPENCLI_BROWSER_CONNECT_TIMEOUT="15",
+                   OPENCLI_BROWSER_COMMAND_TIMEOUT="45" if opening else "20")
         profile = ["--profile", self.profile] if self.profile else []
         proc = await asyncio.create_subprocess_exec(
             self.executable, *profile, "browser", *args,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env=env)
         try:
-            async with asyncio.timeout(45):
+            async with asyncio.timeout(75 if opening else 45):
                 raw, _ = await proc.communicate()
         except TimeoutError:
             raise OpenCLIError("dispatch_timeout_" + args[0]) from None
@@ -109,6 +112,56 @@ class OpenCLIExecutor:
             self.operations.append(Operation(command, tab, (time.monotonic()-start)*1000,
                                              error, self.requested_skill))
 
+    async def _release(self, tab, name, page, target):
+        # A timed-out navigate may still own the Bridge lease. Only retry cleanup.
+        for delay in (0, .5, 1, 2, 4):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                async with asyncio.timeout(8):
+                    await self._call(tab, name, "unbind")
+                return
+            except OpenCLIError as exc:
+                if str(exc) != "SESSION_BUSY":
+                    raise
+                if delay == 4:
+                    # Bridge removes borrowed leases on tabs.onRemoved. Only retire
+                    # our failed B18 target, never other tabs or a shared daemon.
+                    if (getattr(self.session, "_pages", {}).get(tab) is page
+                            and not page.is_closed() and await _target(page) == target):
+                        await page.close()
+                    raise
+
+    async def _open(self, page, tab, name, url):
+        # A late acknowledgement is not permission to send a second navigation.
+        responses = []
+        def record(response):
+            if (response.request.is_navigation_request() and response.frame == page.main_frame
+                    and response.url == url):
+                responses.append(response.status)
+
+        watching = hasattr(page, "remove_listener")
+        if watching:
+            page.on("response", record)
+        try:
+            try:
+                return await self._call(tab, name, "open", url)
+            except OpenCLIError as exc:
+                if str(exc) != "command_result_unknown" or not watching:
+                    raise
+                # Only reconcile a fresh, successful top-level document at the exact
+                # destination. _step still checks identity, URL and the access gate.
+                for _ in range(30):
+                    if page.is_closed() or any(status >= 400 for status in responses):
+                        break
+                    if responses and 200 <= responses[-1] < 300 and page.url == url:
+                        return None
+                    await asyncio.sleep(.2)
+                raise
+        finally:
+            if watching:
+                page.remove_listener("response", record)
+
     async def _step(self, tab, expected, command, *args):
         async def operate(page):
             if page.url != expected:
@@ -120,9 +173,18 @@ class OpenCLIExecutor:
                 state = await self._call(tab, name, "state")
                 if not isinstance(state, dict) or state.get("url") != expected or page.url != expected:
                     raise OpenCLIError("bound_url_mismatch")
-                result = await self._call(tab, name, command, *args)
-            finally:
-                await self._call(tab, name, "unbind")
+                if command == "open":
+                    result = await self._open(page, tab, name, args[0])
+                else:
+                    result = await self._call(tab, name, command, *args)
+            except BaseException as primary:
+                try:
+                    await self._release(tab, name, page, target)
+                except Exception as cleanup:
+                    primary.add_note("OpenCLI cleanup failed: " + type(cleanup).__name__)
+                raise
+            else:
+                await self._release(tab, name, page, target)
             if page.is_closed() or await _target(page) != target:
                 raise OpenCLIError("target_changed")
             return page.url, result
@@ -143,16 +205,30 @@ class OpenCLIExecutor:
             raise OpenCLIError("executor_stopped")
         if _origin(url) != self.origin:
             raise ValueError("目标不在已授权站点")
-        # B18 owns creation and the neutral bootstrap. Only OpenCLI opens work URLs.
-        seed = self.landing.partition("#")[0] + "#scout-" + uuid4().hex
-        status = await self.session.navigate(self.platform, tab, seed)
-        if isinstance(status, WaitingForUser):
-            return status
-        if status != 200:
-            raise OpenCLIError("landing_failed")
-        opened = await self._step(tab, seed, "open", url)
-        if isinstance(opened, WaitingForUser):
-            return opened
+        if self.session_navigation:
+            # Commit/content readiness before acquiring any Bridge lease.
+            status = await self.session.navigate(self.platform, tab, url)
+            if isinstance(status, WaitingForUser):
+                return status
+            if status != 200:
+                raise OpenCLIError("navigation_failed")
+            async def verify(page):
+                if page.url != url:
+                    raise OpenCLIError("navigation_unconfirmed")
+            gate = await self.session.perform(self.platform, tab, verify)
+            if isinstance(gate, WaitingForUser):
+                return gate
+        else:
+            # B18 owns creation and the neutral bootstrap. Only OpenCLI opens work URLs.
+            seed = self.landing.partition("#")[0] + "#scout-" + uuid4().hex
+            status = await self.session.navigate(self.platform, tab, seed)
+            if isinstance(status, WaitingForUser):
+                return status
+            if status != 200:
+                raise OpenCLIError("landing_failed")
+            opened = await self._step(tab, seed, "open", url)
+            if isinstance(opened, WaitingForUser):
+                return opened
         if key:
             self.store.task.enter_detail(key)
         view = await self._step(tab, url, "snapshot")
