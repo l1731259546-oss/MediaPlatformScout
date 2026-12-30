@@ -29,3 +29,57 @@ pyproject.toml 固定 Deep Agents、LangChain、LangChain Core、LangGraph、Lan
 默认按身份及完整原始媒体比对。遇到材料缺失、局部重合、相同标题或疑似水印时优先保留。仅当用户要求每项目一件且元数据包含可靠的同平台 project_id 时，才传 `by_project=True`。
 
 单图像素比较使用可选的本地 FFmpeg，仅通过管道读取本地 PNG/JPEG。当前解码限制为 32 MiB、4,194,304 像素、5 秒。未安装或 `compare_images=False` 时仍可按原始媒体哈希查重。可验证的无损裁剪需要保留至少 60% 面积且定位唯一。缩放、重编码和复杂水印可能漏检，风格近似不会单独触发合并。
+
+## MediaScout 0.2.0 Linux 内测包
+
+从 NewWay 的 codex-output 目录构建。需要 Git、Python 3.12、uv 0.14 和可用的依赖缓存或安装网络。发布整个 dist 目录。请用下列构建器加入技能与 Bridge，直接运行 uv build 会缺少这些资源。安装器先比对本地 SHA-256 清单，来源可信性仍需由分发方确认。
+
+```bash
+python3 tools/build_release.py
+python3 dist/install_release.py "$HOME/.local/opt/mediascout/0.2.0"
+python3 dist/install_release.py --verify "$HOME/.local/opt/mediascout/0.2.0"
+export PATH="$HOME/.local/opt/mediascout/0.2.0/bin:$PATH"
+mediascout doctor
+mediascout demo
+```
+
+首次安装由 uv 按发行目录中的 uv.lock 联网补齐主环境依赖，再装 wheel、检查依赖、自动运行 doctor 并校验安装文件。完整 dist 可复制到仓库外运行。安装器仅接受新目录，已安装环境用 --verify 复核。验装自动使用指定目录内的解释器、临时用户数据和离线替身，依次运行 package_check 与工作台七动作。安装和验装都可加 --port 指定 doctor 检查的空闲端口。浏览器后端及 Chromium 仍按下方说明独立准备。
+
+doctor 显示开发或发行模式、安装元数据版本、声明版本、解释器、安装和加载目录。版本不一致时告警并返回非零。开发环境请用 uv sync --locked 更新元数据，发行环境请核对 PATH 或直接使用目标 bin/mediascout。验装不应直接通过源码解释器运行 tests/package_check.py。
+
+进入 http://127.0.0.1:8765/，保留默认蓝色茶杯需求和上限 3。蓝杯出现后点预算 +1，导出阶段页，改为“只保留红色茶杯”，待蓝杯复审为不通过后点检查并继续。出现红杯后点终止并打开最终交付。刷新后可看历史交付。演示只识别这两种颜色，任务使用合成插图和固定响应，浏览器只需打开工作台。退出服务用 Ctrl+C。可用 --port 调整端口。doctor 的 NOT_VERIFIED 表示需在目标主机复核。
+
+### 数据与升级
+
+- 默认配置在 ~/.config/mediascout/config.toml。复制发行目录的 config.example.toml 到此处，权限 0600。进程环境优先，demo 不加载该文件。
+- 默认数据在 ~/.local/share/mediascout/，子目录 tasks、demo、tools 分别存放正式任务、演示任务和独立浏览器工具。登录态沿用 ~/.mediaplatformscout/profiles/<配置名>。可在环境中设置 MPS_HOME 统一指向独立用户目录，下设 config、data、profiles。请使用同一个用户目录升级。
+- 新版装到新版本目录，旧任务停止后切换 PATH。回退时切回旧 PATH。mediascout history 输出报告地址。旧 CLI 的相对 tasks 目录用 mediascout history --root /原路径/tasks 查看，或给工作台传 --root。保留整份旧数据，历史读取不恢复执行。浏览器版本回退前另行备份登录配置。
+- 可选 MPS_SKILLS_DIR 指向受信任的 Collector 技能根目录，按任务重新加载。MPS_TOOLS_DIR 指向运行工具根目录，MPS_OPENCLI_BIN、MPS_OPENCLI_EXTENSION、MPS_BROWSER_USE_PYTHON 可覆盖组件位置。应用目录保持只读。
+
+### 真实模式另行授权
+
+在包含发行文件的目录配齐需要的后端，Linux 有界面运行需要显示环境。下例使用默认用户路径。独立锁来自本次 Linux Python 3.12 环境，目标机器需单独验收。浏览器组件按需安装，混用需要两套。
+
+```bash
+T="$HOME/.local/share/mediascout/tools"
+mkdir -p "$T"
+playwright install chromium
+# OpenCLI requires Node >=20.18.1
+cp package.json package-lock.json "$T/"
+npm ci --prefix "$T" --ignore-scripts --no-audit --no-fund
+# Browser Use
+uv venv --python 3.12 "$T/browser-use/.venv"
+uv pip install --python "$T/browser-use/.venv/bin/python" -r browser-use-linux.lock
+mediascout doctor --backend hybrid
+```
+
+只对已批准的任务配置三角色 openai: 兼容模型、OPENAI_API_KEY、HTTPS 端点和正整数 MPS_MODEL_LIMIT。默认真实请求关闭。MPS_BUDGET_ID 标识一批独立批准的请求，各任务共享 data 下 requests-v1.sqlite3，在同步或异步发送前扣账，超时与失败不退，禁用 SDK 自动重试。同一批次禁止更改上限。到限停止并写出 model_limit，已发出的请求可能仍在返回。浏览额度 +1 不改变模型上限。新批次须重新批准，勿更换目录或删除账本重置用量。开启 LangSmith 时完整提示与响应可能外发，仅使用允许追踪的材料。
+
+```bash
+mediascout web --preset unsplash --backend opencli
+mediascout web --browser-url "$AUTHORIZED_URL" --backend browser-use
+mediascout web --browser-url "$AUTHORIZED_URL" --backend hybrid --hybrid-first opencli
+mediascout cli --help
+```
+
+unsplash 预设固定为 red-castle 搜索页。web 一次一个任务。doctor 检查组件文件和版本，不能代替真实接管。TLS 始终校验目标证书，MPS_PROXY_CA_FILE 仅用于 HTTPS 上游代理连接。若代理重签目标证书，需单独在目标浏览器信任库安装获批准的 CA，证书错误时停止。

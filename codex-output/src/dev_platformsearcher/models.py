@@ -108,7 +108,8 @@ def create_model(
     selected = getattr(models, role)
     provider, model_id = selected.split(":", 1)
     callbacks = [_UsageObserver(role, selected, on_call)] if on_call is not None else []
-    options = {}
+    from .quota import clients
+    options = clients(provider,role)
     if (selected == "openai:qwen3.6-flash" and role in ("orchestrator", "reviewer")
             and not models.qwen_flash_thinking):
         # Do not cap the answer or alter Collector tool selection.

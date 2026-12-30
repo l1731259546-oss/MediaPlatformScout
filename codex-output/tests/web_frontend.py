@@ -13,12 +13,20 @@ from http.client import HTTPConnection, HTTPResponse
 from unittest.mock import patch
 from uuid import uuid4
 
-import c06
+
+DEMO = "--installed-demo" in sys.argv
+if DEMO:
+    from dev_platformsearcher import demo
+    from types import SimpleNamespace
+    c06 = SimpleNamespace(V1=demo.BLUE,V2=demo.RED)
+    ROOT = Path(os.environ["MPS_HOME"])/"checks"
+else:
+    import c06
+    ROOT = c06.TMP.parent/"web_frontend"
+    PNG = c06.c05.CODE/"fixtures/browser-pilot/site/a/a01.png"
+
+
 from dev_platformsearcher import web_frontend as web
-
-ROOT = c06.TMP.parent/"web_frontend"
-PNG = c06.c05.CODE/"fixtures/browser-pilot/site/a/a01.png"
-
 
 def offline():
     c06.setup(False,12)
@@ -102,7 +110,14 @@ def run():
                     source=f"https://example.invalid/{i}")
     feed.write_text(json.dumps([[item(1,"蓝色")],{"wait":"人工验证"},
                                 [item(2,"红色")],{"wait":"再次确认"}]))
-    app = web.Console(root,["--feed",str(feed)],[sys.executable,"-B",str(Path(__file__).resolve()),"--child"])
+    if DEMO:
+        from dev_platformsearcher import launcher
+        with patch.object(web,"serve") as entry:
+            assert launcher.main(["demo"])==0
+            app,default_port = entry.call_args.args
+            assert default_port==8765
+    else:
+        app = web.Console(root,["--feed",str(feed)],[sys.executable,"-B",str(Path(__file__).resolve()),"--child"])
     try:
         server = web.ThreadingHTTPServer((web.HOST,0),web.Handler)
         transport = "tcp-loopback"
@@ -170,7 +185,7 @@ def run():
         task=s["task_id"]
         base="/task/"+task+"/"
         request(base+"task.sqlite3",code=404)
-        assert request(base+s["reviews"][0]["image"])==PNG.read_bytes()
+        assert request(base+s["reviews"][0]["image"])==(demo.picture(False) if DEMO else PNG.read_bytes())
         send("status")
         wait(lambda s:"已保存" in s["message"])
         send("budget")
@@ -192,6 +207,9 @@ def run():
         assert done["message"]=="terminated" and "final.html" in done["reports"]
         final=request(base+"final.html").decode()
         assert "红色茶杯" in final and "蓝色茶杯" not in final
+        assert request("/history/"+task).decode()==final
+        assert "/history/"+task in request("/").decode()
+        request("/history/../task.sqlite3",code=404)
         send("resume",409)
         report=dict(result="PASS",transport=transport,task_id=task,model_requests=0,
                     langsmith=False,actions=["start","status","budget","export","revise","resume","stop"])

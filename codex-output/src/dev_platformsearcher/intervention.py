@@ -196,6 +196,7 @@ class Intervention(Workflow):
             raise RuntimeError("重复运行或 Trace 任务不匹配")
         self._platforms, self._exclusions = _names(platforms), _names(exclusions)
         self._trace_id = str(self.trace.trace_id) if self.trace and self.trace.trace_id else None
+        from .quota import denied, exhausted as model_limit
         self._emit("started", trace_id=self._trace_id)
         self._running = True
         try:
@@ -211,9 +212,11 @@ class Intervention(Workflow):
                         break
                     # A budget increase during drain may reopen collection.
         except BaseException as exc:
+            if denied.is_set() and isinstance(exc,Exception):
+                return self._emit("finished", reason="model_limit")
             self._emit("finished",reason="cancelled" if isinstance(exc,asyncio.CancelledError)
                        else "failed",**error_detail(exc))
             raise
         finally:
             self._running = False
-        return self._emit("finished",reason=reason)
+        return self._emit("finished",reason="model_limit" if model_limit.is_set() else reason)

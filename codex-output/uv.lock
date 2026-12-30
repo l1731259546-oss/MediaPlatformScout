@@ -377,10 +377,11 @@ wheels = [
 
 [[package]]
 name = "dev-platformsearcher"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "deepagents" },
+    { name = "httpx2" },
     { name = "langchain" },
     { name = "langchain-core" },
     { name = "langchain-openai" },
@@ -392,6 +393,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "deepagents", specifier = "==0.7.56" },
+    { name = "httpx2", specifier = "==2.18.2" },
     { name = "langchain", specifier = "==1.7.1" },
     { name = "langchain-core", specifier = "==1.9.6" },
     { name = "langchain-openai", specifier = "==1.8.11" },

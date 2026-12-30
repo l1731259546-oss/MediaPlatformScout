@@ -210,6 +210,13 @@ async def detail_cases(folder):
 async def offline(folder):
     import c01
     sys.addaudithook(c01.guard)
+    with patch.dict(os.environ,{"MPS_PROXY_CA_FILE":"test-ca.pem"},clear=True), patch(
+            "ssl.create_default_context") as factory:
+        BrowserProxy("proxy.invalid",80,False,b"")
+        factory.assert_not_called()
+        BrowserProxy("proxy.invalid",443,True,b"")
+        factory.return_value.load_verify_locations.assert_called_once_with(cafile="test-ca.pem")
+        print("PASS custom CA only for TLS upstream")
     with patch.dict(os.environ,{"https_proxy":TEST_PROXY},clear=True):
         proxy = BrowserProxy.from_env()
         await exchange(proxy,b"CONNECT example.invalid:443 HTTP/1.1",b"\x16\x03opaque-tunnel")
@@ -256,7 +263,7 @@ async def offline(folder):
             if enabled:
                 assert opts["proxy"]["server"]=="http://127.0.0.1:45678"
                 assert set(opts["proxy"]["bypass"].split(","))=={"127.0.0.1","localhost","[::1]"}
-                assert opts["user_agent"]==PROXY_USER_AGENT and opts["ignore_https_errors"] is True
+                assert opts["user_agent"]==PROXY_USER_AGENT and not opts.get("ignore_https_errors",False)
                 server.close.assert_called_once()
                 server.wait_closed.assert_awaited_once()
                 if not fail:

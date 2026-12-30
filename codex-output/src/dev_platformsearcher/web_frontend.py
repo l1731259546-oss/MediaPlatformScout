@@ -5,6 +5,7 @@ Override --port, --root, --platform and --browser-url or --feed at server startu
 Starting a task runs the configured CLI models. One active task per server.
 """
 import argparse
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -34,6 +35,9 @@ def requirement(data):
 class Console:
     def __init__(self, root, source, prefix=CLI, *, backend="opencli", hybrid_first="opencli"):
         self.root = root.resolve()
+        self.notice = "开始后会按本机配置调用模型。请只使用已授权内容。"
+        self.prefill = ""
+        self.metered = False
         self.backend = backend
         self.hybrid_first = hybrid_first if backend=="hybrid" else None
         order = ("--hybrid-first", hybrid_first) if self.hybrid_first else ()
@@ -50,6 +54,12 @@ class Console:
         if type(limit) is not int or not 1 <= limit <= 2147483647:
             raise ValueError
         text = requirement(data)
+        if self.metered:
+            from .quota import Budget
+            meter = Budget()
+            if meter.used() >= meter.limit:
+                self.state.update(message="model_limit")
+                raise RuntimeError("model_limit")
         proc = subprocess.Popen([*self.prefix,*self.args,"--limit",str(limit),"--",text],
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8",bufsize=1)
         self.task = None
@@ -205,7 +215,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403)
         app = self.server.app
         if self.path=="/":
-            return self.reply(200,PAGE.replace("__TOKEN__",app.token).encode(),"text/html; charset=utf-8")
+            links = []
+            for page in app.root.glob("*/final.html"):
+                name = page.parent.name
+                if (re.fullmatch("[a-f0-9]{32}",name) and not page.parent.is_symlink()
+                        and not page.is_symlink() and page.is_file()):
+                    links.append(f'<p><a target="_blank" rel="noopener" href="/history/{name}">{name}</a></p>')
+            body = (PAGE.replace("__TOKEN__",app.token).replace("__HISTORY__","".join(links))
+                    .replace("__PREFILL__",escape(app.prefill)).replace("__NOTICE__",escape(app.notice)))
+            return self.reply(200,body.encode(),"text/html; charset=utf-8")
+        prior = re.fullmatch(r"/history/([a-f0-9]{32})",self.path)
+        if prior:
+            path = app.root/prior[1]/"final.html"
+            if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                return self.reply(404)
+            return self.reply(200,path.read_bytes(),"text/html; charset=utf-8")
         if self.path=="/api/state":
             return self.reply(200,app.snapshot())
         try:
@@ -250,17 +274,21 @@ def serve(app,port=8765):
             app.close()
 
 
-def main():
+def main(argv=None, *, packaged=False):
+    from . import runtime
     parser = argparse.ArgumentParser(description="Scout 本机控制台")
     parser.add_argument("--port",type=int,default=8765)
-    parser.add_argument("--root",type=Path,default=Path("tasks"))
+    parser.add_argument("--root",type=Path,default=runtime.tasks() if packaged else Path("tasks"))
     parser.add_argument("--platform")
     parser.add_argument("--backend", choices=("opencli","browser-use","hybrid"), default="opencli")
     parser.add_argument("--hybrid-first", choices=("opencli","browser-use"))
     source = parser.add_mutually_exclusive_group()
+    source.add_argument("--preset",choices=("unsplash",),help="Unsplash 红色城堡试点")
     source.add_argument("--browser-url",default="http://127.0.0.1:8766/start")
     source.add_argument("--feed",type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.preset=="unsplash":
+        args.browser_url="https://unsplash.com/s/photos/red-castle"
     if not 1<=args.port<=65535:
         parser.error("端口应为 1–65535")
     if args.hybrid_first and args.backend!="hybrid":
@@ -278,7 +306,12 @@ def main():
         options = ["--browser-url",args.browser_url]
     if args.platform:
         options.extend(["--platform",args.platform])
-    serve(Console(args.root,options,backend=args.backend,hybrid_first=args.hybrid_first or "opencli"),args.port)
+    app = Console(args.root,options,backend=args.backend,hybrid_first=args.hybrid_first or "opencli")
+    if packaged:
+        from .launcher import preflight
+        app.notice = "真实任务 · "+preflight(None if args.feed else args.backend)+" · "+str(app.root)
+        app.metered = True
+    serve(app,args.port)
 
 
 PAGE = r"""<!doctype html>
@@ -305,16 +338,17 @@ article p{margin:8px 0}article small{display:block}.no{background:#fcebe6;color:
 @media(max-width:600px){#agents{grid-template-columns:1fr}section{padding:15px}}
 </style>
 <main>
-<header><strong>Scout</strong><span id="phase">连接中</span></header>
+<header><strong>MediaScout</strong><span id="phase">连接中</span></header>
 <section>
 <h1>采集工作台</h1>
 <form id="form">
 <label for="req">采集需求</label>
-<textarea required id="req" rows="3" maxlength="4000" placeholder="想收集什么作品？描述筛选条件和希望保留的内容。"></textarea>
+<textarea required id="req" rows="3" maxlength="4000" placeholder="想收集什么作品？描述筛选条件和希望保留的内容。">__PREFILL__</textarea>
 <div class="row"><label>浏览上限 <input id="limit" required type="number" min="1" max="2147483647" value="3"></label>
 <button class="primary" id="start" disabled>开始采集</button></div>
 </form>
-<p id="source"></p><small>开始后会按本机配置调用模型。请只使用已授权内容。</small>
+<p id="source"></p><small>__NOTICE__</small>
+<details><summary>历史交付（刷新后更新）</summary>__HISTORY__</details>
 <div id="controls" hidden>
 <p id="current"></p><div class="row">
 <button data-act="status">状态</button><button data-act="budget">预算 +1</button>
@@ -333,7 +367,7 @@ article p{margin:8px 0}article small{display:block}.no{background:#fcebe6;color:
 const $=id=>document.getElementById(id);
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text??'';return n};
 const phases={idle:'待开始',starting:'启动中',running:'采集中',finished:'已结束',failed:'任务失败'};
-const words={planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限'};
+const words={model_limit:"模型请求额度已用完",planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限'};
 const names={'live.html':'实时结果','final.html':'最终交付'};
 let state={},lastFeed='',lastLinks='',pending=false;
 function link(url,text){
@@ -350,7 +384,7 @@ function render(s){
  $('current').textContent='版本 '+s.version+' · '+s.requirement;
  const backendName={'opencli':'OpenCLI','browser-use':'Browser Use'};
  const route=s.handoff?backendName[s.handoff.source]+' → '+backendName[s.handoff.target]+' ('+s.handoff.outcome+')':'起始 '+backendName[s.hybrid_first];
- const backend=s.backend==='hybrid'?'Hybrid · '+route:backendName[s.backend];
+ const backend=s.source==='demo'?'离线演示':s.backend==='hybrid'?'Hybrid · '+route:backendName[s.backend];
  $('source').textContent=backend+' · '+s.source+(s.task_id?' · '+s.task_id:'');
  $('wait').textContent=s.waiting?s.waiting+'。处理完成后请检查并继续。':'';
  document.querySelector('[data-act=resume]').hidden=!s.waiting;
