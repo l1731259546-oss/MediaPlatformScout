@@ -117,13 +117,15 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="mediascout")
     sub = parser.add_subparsers(dest="cmd",required=True)
-    for cmd in ("doctor","demo","history","web","cli"):
+    for cmd in ("doctor","demo","history","diagnose","web","cli"):
         p = sub.add_parser(cmd)
         if cmd in ("doctor","demo"):
             p.add_argument("--port",type=int,default=8765)
         if cmd=="doctor":
             p.add_argument("--backend",choices=("opencli","browser-use","hybrid"))
-        if cmd=="history":
+        if cmd=="diagnose":
+            p.add_argument("--task")
+        if cmd in ("history","diagnose"):
             p.add_argument("--root",type=Path)
     try:
         if argv[:1] != ["demo"]:
@@ -135,6 +137,9 @@ def main(argv=None):
                 from .web_frontend import main as dispatch
             return dispatch(argv[1:],packaged=True)
         args = parser.parse_args(argv)
+        if args.cmd=="diagnose":
+            from .diagnostics import last_failure
+            return last_failure(args.root or runtime.tasks(),args.task)
         if args.cmd=="history":
             roots = [args.root.absolute()] if args.root else [runtime.tasks(),runtime.location("data")/"demo"]
             for root in roots:

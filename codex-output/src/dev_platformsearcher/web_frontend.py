@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import socket
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 
 from .task_state import TaskState
 from . import runtime
+from .diagnostics import error_detail, format_failure, redact
 
 HOST = "127.0.0.1"
 CLI = (sys.executable, "-B", "-u", "-X", "utf8", "-m", "dev_platformsearcher.cli", "--web-worker")
@@ -41,6 +43,7 @@ class Console:
         self.notice = "开始后会按本机配置调用模型。请只使用已授权内容。"
         self.prefill = ""
         self.metered = False
+        self.launched = time.monotonic()
         self.startup_timeout = 120 if prefix == CLI else None
         self.mode = "web"
         self.backend = backend
@@ -52,13 +55,21 @@ class Console:
         self.proc = self.task = None
         self.token = secrets.token_hex(24)
         self.files = {}
-        self.state = dict(phase="idle",source=source[1],task_id="",reviews=[],agents={})
+        self.state = dict(phase="idle",source=redact(source[1]) if source[0]=="--browser-url" else source[1],task_id="",reviews=[],agents={})
 
     def start(self, data):
         limit = data.get("limit")
         if type(limit) is not int or not 1 <= limit <= 2147483647:
             raise ValueError
         text = requirement(data)
+        if self.args[:2]==("--browser-url","http://127.0.0.1:8766/start"):
+            try:
+                with socket.create_connection(("127.0.0.1",8766), timeout=1):
+                    pass
+            except OSError as exc:
+                self.launched = time.monotonic()
+                self.failure(error_detail(exc),"本地模拟站 8766 未就绪，请用 --browser-url 指定已授权列表页")
+                raise RuntimeError("fixture_unavailable") from None
         if self.metered:
             from .quota import Budget
             meter = Budget()
@@ -95,6 +106,14 @@ class Console:
             print(f"[MediaScout {self.mode}]",entry,file=sys.stderr,flush=True)
         except (OSError, UnicodeError):
             pass  # A detached or legacy console must not stop the event reader.
+
+    def failure(self, data, fallback):
+        report = format_failure(data, fallback)
+        summary = report.splitlines()[0]
+        if self.state.get("error") != summary or not self.state.get("diagnostic"):
+            self.startup(report)
+        self.state.update(phase="failed", waiting="", agents={}, error=summary,
+                          message=summary, diagnostic=report)
 
     def startup_expired(self, proc):
         with self.lock:
@@ -149,7 +168,7 @@ class Console:
                         self.apply(row)
         except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
             with self.lock:
-                self.state.update(phase="failed",message="读取事件失败："+type(exc).__name__)
+                self.failure(error_detail(exc),"读取工作流事件")
             proc.stdin.close()
         finally:
             proc.stdout.close()
@@ -200,13 +219,13 @@ class Console:
                                 "termination_requested":"已请求终止"}.get(d.get("kind"),"已收到回执")
         elif kind=="invalid":
             s["message"] = "操作未生效，请检查当前状态或登录页面"
+        elif kind=="finished" and d.get("reason")=="failed":
+            self.failure(d,"工作流运行")
         elif kind=="finished":
             s.update(phase="failed" if d["reason"]=="failed" else "finished",
                      waiting="",message=d.get("error") or d["reason"],agents={})
         elif kind=="error":
-            if self.startup_timeout:
-                self.startup(row["error"])
-            s.update(phase="failed",error=row["error"],message=row["error"])
+            self.failure(row, "工作流运行" if s.get("task_id") else s.get("startup_stage","启动"))
 
     def add_card(self,d):
         with self.task.transaction() as db:
@@ -413,7 +432,7 @@ button:disabled{opacity:.45;cursor:default}button:hover:enabled{border-color:#00
 .primary{background:#12634f;color:white;border-color:#12634f}.danger{color:#a03e32}
 #phase,.tag{padding:4px 12px;border-radius:30px;background:#e2f3e9;color:#16644f;font-size:13px}
 #wait:not(:empty){padding:14px;background:#fff3ce;border-radius:10px;margin:12px 0;color:#714d07}
-#source,#msg,#current,article{overflow-wrap:anywhere}#source{margin:12px 0 0}#msg{margin:10px 0;color:#865022}
+#steps{white-space:pre-wrap;overflow-wrap:anywhere}#source,#msg,#current,article{overflow-wrap:anywhere}#source{margin:12px 0 0}#msg{margin:10px 0;color:#865022}
 #agents{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
 #agents div{padding:14px;background:#edf1ed;border-radius:10px}#agents b{display:block}
 a{color:#006f60}nav{margin-top:14px}#feed{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:16px}
@@ -474,6 +493,10 @@ function render(s){
  $('wait').textContent=s.waiting?s.waiting+'。处理完成后请检查并继续。':'';
  document.querySelector('[data-act=resume]').hidden=!s.waiting;
  $('msg').textContent=words[s.message]||s.message||'';
+ if(s.diagnostic && $('startup').dataset.lastError!==s.diagnostic){
+  $('startup').open=true;
+  $('startup').dataset.lastError=s.diagnostic;
+ }
  $('startup').hidden=!s.startup_log?.length;
  $('steps').replaceChildren(...(s.startup_log||[]).map(step=>el('li',step)));
  $('counts').textContent=s.task_id?'已浏览 '+s.used+' / '+s.limit+'　待审 '+s.pending+'　已审 '+s.reviewed+'　通过 '+s.passed:'尚未启动任务';

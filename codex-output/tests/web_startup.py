@@ -18,6 +18,12 @@ def child(mode, argv):
         import c11
         root = Path(argv[argv.index("--root")+1])
         c11.setup(root,"offline","A",False)
+        if mode == "error":
+            from playwright.async_api import Error
+            async def broken_navigation(page,url,**kw):
+                raise Error("Page.goto: net::ERR_CONNECTION_REFUSED at https://demo:fakePass@scout.invalid/?key=privateQuery "
+                            "API_KEY=syntheticSecret Authorization: Bearer fakeToken")
+            c11.FakePage.goto = broken_navigation
         if mode == "stall":
             async def stalled_browser(session):
                 await asyncio.sleep(300)
@@ -27,7 +33,7 @@ def child(mode, argv):
     return cli.main(argv[1:],local_worker=partial(cli.run_web_worker, setup=offline))
 
 
-def test(stall):
+def test(stall,fail):
     import c11
     root = c11.CODE.parent/".scratch/tmp/web-startup"/uuid4().hex/"opencli"
     root.mkdir(parents=True)
@@ -35,7 +41,7 @@ def test(stall):
     app = web.Console(root,["--browser-url",c11.BASE+"page0","--platform","fixture"])
     assert app.startup_timeout==120 and app.prefix[-1]=="--web-worker"
     app.prefix = (*app.prefix[:-3],str(Path(__file__).resolve()),"--child",
-                  "stall" if stall else "normal",app.prefix[-1])
+                  "stall" if stall else "error" if fail else "normal",app.prefix[-1])
     start = time.monotonic()
     try:
         app.submit(dict(action="start", requirement=c11.REQUEST,limit=3))
@@ -49,7 +55,12 @@ def test(stall):
         assert not state["busy"] and proc.poll() is not None
         stages = [line.split(" · ",1)[1] for line in state["startup_log"]]
         assert "启动 Chromium · opencli" in stages, stages
-        if stall:
+        if fail:
+            assert proc.returncode and state["phase"]=="failed" and state["used"]==0
+            assert all(v in state["diagnostic"] for v in ("页面导航","Error","ERR_CONNECTION_REFUSED","broken_navigation"))
+            assert all(v not in str(state) for v in ("privateQuery","fakePass","syntheticSecret","fakeToken"))
+            assert "接入任务源与事件流 · Error" not in state["message"]
+        elif stall:
             assert 119 <= elapsed < 140 and state["phase"]=="failed", state
             assert "启动超时" in state["message"] and "Chromium" in state["message"]
         else:
@@ -68,4 +79,4 @@ def test(stall):
 if __name__=="__main__":
     if sys.argv[1:2]==["--child"]:
         sys.exit(child(sys.argv[2],sys.argv[3:]))
-    test("--stall" in sys.argv)
+    test("--stall" in sys.argv,"--error" in sys.argv)

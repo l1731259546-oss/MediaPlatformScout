@@ -156,3 +156,20 @@ uv run mediascout web --backend opencli --browser-url "$env:AUTHORIZED_URL" 2>&1
 ```
 
 在原工作台启动一次任务，若已启动则不要重复点击。若失败，请提供最后一条启动记录、耗时、异常类型及去掉本机用户名和目录的堆栈。不要发送整份 .env、密钥、Cookie 或带凭据的链接。Windows 超时清理仅针对本次任务 PID 及其子进程，不按浏览器名称结束系统进程。
+
+### Windows 已启动但浏览数仍为 0 的只读排查
+
+请在原来的 Windows 用户、同一个 MPS_HOME 下运行。以下命令只读已有任务，不启动浏览器、不发送模型或 LangSmith 请求。默认定位最近修改的失败任务，先核对输出中的任务 ID、浏览用量和上限。旧任务可能只有异常链，不能补生成当时的堆栈。
+
+```powershell
+cd codex-output
+uv run mediascout diagnose
+# 使用自定义任务目录或指定任务时
+uv run mediascout diagnose --root "D:\Scout\tasks" --task "<32位任务ID>"
+```
+
+“工作流已启动”之后的错误应结合运行阶段、异常消息和调用栈定位。页面会展开启动记录，终端出同一份脱敏诊断。堆栈只含文件名、行号和函数，不收集局部变量或源码。仅回传核对过的诊断段落，勿外发 SQLite、完整日志或凭据。
+
+Web 的列表地址来自启动参数。只输入“Pinterest 找红色城堡”不会自动替换列表 URL。若未指定 --browser-url 或 --preset，默认使用本地模拟站 127.0.0.1:8766/start。该站不可达时现在会在启动模型之前提示。若旧记录显示的是不同地址，请按实际报错判断。原站点的登录和限制处理规则保持不变。
+
+复核诊断链路可执行 `uv run python -B tests/web_startup.py --error`。它在模拟站注入导航错误，测试通过时任务本身应显示 failed、0/3，断言阶段、异常类型、消息、栈和脱敏。用不带 --error 的同一命令验证正常流程。

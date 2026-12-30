@@ -47,7 +47,7 @@ def feed(path):
 _LINKS = """() => ({
   links: Array.from(document.querySelectorAll('main a[href], a[data-work-id][href]'))
     .filter(a => !a.relList.contains('next'))
-    .map(a => [a.href, a.dataset.workId || '', a.innerText.trim(),
+    .map(a => [a.href, a.dataset.workId || '', (a.innerText || a.textContent || '').trim(),
                a.dataset.promoted === 'true']),
   next: document.querySelector('a[rel~=next]')?.href
 })"""
@@ -604,7 +604,10 @@ class WebStream:
         return self.current
 
     def send(self, row):
+        if row["kind"] == "activity" and row["data"]["action"] not in ("waiting","stopped","draining"):
+            self.stage = row["data"]["role"] + " · " + row["data"]["action"]
         if row["kind"] == "started":
+            self.stage = "工作流运行"
             faulthandler.cancel_dump_traceback_later()
         print(json.dumps(row, ensure_ascii=True), flush=True)
 
@@ -625,13 +628,10 @@ def run_web_worker(args, *, setup=None):
             runner.run(serve(args, stream, setup, progress=stream.progress))
         return 0
     except Exception as exc:
-        while isinstance(exc, BaseExceptionGroup):
-            exc = exc.exceptions[0]
-        detail = {}
-        if "dev_platformsearcher.workflow" in sys.modules:
-            from .workflow import error_detail
-            detail = error_detail(exc)
-        detail["error"] = f"{stream.stage} · {type(exc).__name__}"
+        from .diagnostics import error_detail
+        detail = error_detail(exc)
+        if not detail["error_stage"]:
+            detail["error_stage"] = stream.stage
         stream.send(dict(kind="error", **detail))
         return 1
     finally:
@@ -647,7 +647,7 @@ def worker(args,pipe,setup):
         with asyncio.Runner(loop_factory=service_loop) as loop:
             loop.run(serve(args,pipe,setup))
     except Exception as exc:
-        from .workflow import error_detail
+        from .diagnostics import error_detail
         pipe.send(dict(kind="error",**error_detail(exc)))
         raise SystemExit(1)
     finally:
