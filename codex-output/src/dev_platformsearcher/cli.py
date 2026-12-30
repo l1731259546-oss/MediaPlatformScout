@@ -1,6 +1,7 @@
 """CLI client for an owned local task service. Authorized browser or JSON feed."""
 import argparse
 import asyncio
+import faulthandler
 from contextlib import nullcontext, asynccontextmanager, AsyncExitStack
 from functools import partial
 from urllib.parse import urlsplit
@@ -437,17 +438,21 @@ def _build_service(args, task, cfg, calls, progress=None):
 
 
 async def serve(args, pipe, setup, *, progress=None):
+    if progress:
+        progress("加载运行配置")
     if setup:
         setup()
     from .config import load_config
     from .task_state import TaskState
+    cfg = load_config()
     if progress:
         progress("创建任务数据库")
-    cfg = load_config()
     task = TaskState.create(args.root,args.requirement,args.limit)
     calls = []
     async with AsyncExitStack() as sessions:
         if getattr(args,"browser_url",None):
+            if progress:
+                progress("加载浏览器组件")
             from .browser_session import BrowserSession
             extension = runtime.extension()
             browser = BrowserSession(cfg.browser, expose_cdp=args.backend!="opencli",
@@ -456,7 +461,16 @@ async def serve(args, pipe, setup, *, progress=None):
             # even when graph creation fails or the task ends before the first fetch.
             async with asyncio.TaskGroup() as startup:
                 ready = startup.create_task(sessions.enter_async_context(browser))
-                service = await asyncio.to_thread(_build_service,args,task,cfg,calls)
+                if progress:
+                    # Web: keep the startup watchdog armed through browser initialization.
+                    # Let Playwright initialize before importing the agent stack in a thread.
+                    progress("启动 Chromium · "+args.backend)
+                    await ready
+                    progress("浏览器就绪，加载 Agent 框架")
+                    service = await asyncio.to_thread(_build_service,args,task,cfg,calls,progress)
+                    progress("启动工作流")
+                else:
+                    service = await asyncio.to_thread(_build_service,args,task,cfg,calls)
                 service.browser, service.browser_ready = browser, ready
                 await _run_service(args,pipe,service,cfg,None,partial(browser_pages,args))
         else:
@@ -537,7 +551,11 @@ async def _run_service(args,pipe,service,cfg,source,factory):
             except (TypeError,ValueError,KeyError,RuntimeError) as exc:
                 send(dict(kind="invalid",command=seq,received_ns=received,error=type(exc).__name__))
 
+    if hasattr(pipe,"progress"):
+        pipe.progress("初始化追踪上下文" if trace else "准备事件流")
     with trace.task() if trace else nullcontext():
+        if hasattr(pipe,"progress"):
+            pipe.progress("接入任务源与事件流")
         pages = factory(service, cfg) if factory else nullcontext(source)
         async with pages as source, asyncio.TaskGroup() as group:
             group.create_task(send_events())
@@ -555,6 +573,69 @@ def service_loop():
         def select(self, timeout=None):
             return super().select(POLL if timeout is None else min(POLL,timeout))
     return asyncio.SelectorEventLoop(Selector())
+
+
+class WebStream:
+    """The web server already isolates this process. No nested spawn or named pipe."""
+    def __init__(self):
+        self.commands = queue.SimpleQueue()
+        self.stage = "启动任务进程"
+        self.current = None
+
+    def read_commands(self):
+        # A separate descriptor avoids blocking Python shutdown on stdin's buffer.
+        try:
+            with open(os.dup(sys.stdin.fileno()), "r", encoding="utf-8") as stream:
+                for seq, line in enumerate(stream, 1):
+                    self.commands.put((seq, line))
+        finally:
+            self.commands.put(None)
+
+    def poll(self, timeout):
+        try:
+            self.current = self.commands.get(timeout=timeout)
+            return True
+        except queue.Empty:
+            return False
+
+    def recv(self):
+        if self.current is None:
+            raise EOFError
+        return self.current
+
+    def send(self, row):
+        if row["kind"] == "started":
+            faulthandler.cancel_dump_traceback_later()
+        print(json.dumps(row, ensure_ascii=True), flush=True)
+
+    def progress(self, stage):
+        self.stage = stage
+        self.send(dict(kind="startup", stage=stage))
+
+
+def run_web_worker(args, *, setup=None):
+    stream = WebStream()
+    try:
+        stream.progress("初始化事件循环")
+        if sys.stderr is not None:
+            faulthandler.dump_traceback_later(45, file=sys.stderr)
+        threading.Thread(target=stream.read_commands, daemon=True).start()
+        # Windows creates the loop's wakeup socket pair before the network guard.
+        with asyncio.Runner(loop_factory=service_loop) as runner:
+            runner.run(serve(args, stream, setup, progress=stream.progress))
+        return 0
+    except Exception as exc:
+        while isinstance(exc, BaseExceptionGroup):
+            exc = exc.exceptions[0]
+        detail = {}
+        if "dev_platformsearcher.workflow" in sys.modules:
+            from .workflow import error_detail
+            detail = error_detail(exc)
+        detail["error"] = f"{stream.stage} · {type(exc).__name__}"
+        stream.send(dict(kind="error", **detail))
+        return 1
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 def worker(args,pipe,setup):
@@ -682,4 +763,6 @@ def main(argv=None, *, worker_setup=None, source_factory=None, packaged=False, l
     return proc.exitcode
 
 if __name__=="__main__":
+    if sys.argv[1:2] == ["--web-worker"]:
+        sys.exit(main(sys.argv[2:], local_worker=run_web_worker))
     sys.exit(main())

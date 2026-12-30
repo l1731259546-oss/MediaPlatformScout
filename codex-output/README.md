@@ -135,3 +135,24 @@ uv run mediascout web --backend opencli --browser-url "$env:AUTHORIZED_URL"
 ```
 
 切换执行器时先关闭旧工作台，将 --backend 改为 browser-use 或 hybrid。混用可附加 --hybrid-first opencli。工作台依旧只监听本机。使用完整 dist 发行目录时，安装命令为 `py -3.12 dist/install_release.py .\releases\scout`，验装加 --verify，启动用 `.\releases\scout\Scripts\mediascout.exe demo`。发行形态与源码版的工具目录不同，按需指定 MPS_TOOLS_DIR。
+
+### Windows 真实 Web 卡在启动中时
+
+真实工作台与 Demo 都由 Web 直接启动一个独立 Python 任务进程。真实 Web 先确认 Chromium 成功启动，再初始化三角色，最后接入任务源、追踪上下文和事件流。独立终端 CLI 继续使用原进程架构。工作台的“启动记录”可展开查看各阶段累计秒数，终端同步打印 `[MediaScout web]`。阶段是进程的执行位置，不能单凭某一行断定是网络或模型故障。
+
+从 codex-output 运行以下零模型回归。模拟站使用 C11 离线页面、浏览器替身和固定模型响应，无需启动真实站点或输入密钥。第二条故意挂起浏览器初始化，约需两分钟。
+
+```powershell
+uv run python -B tests/web_startup.py
+uv run python -B tests/web_startup.py --stall
+```
+
+第一条应显示 used=3、reviews=3、PASS。第二条应在 45 秒输出一次所有 Python 线程堆栈，120 秒报告启动超时、回收任务进程，测试本身返回 PASS。真实工作流发出 started 后两项启动计时器均取消，运行时等待人工接管不受此限。
+
+真实复测须先确认模型授权和剩余额度，保持原来的 MPS_HOME、预算批次和后端。关闭旧服务，确认环境更新后在 PowerShell 同时保存标准输出和错误流。把 AUTHORIZED_URL 设为已授权的原列表页。
+
+```powershell
+uv run mediascout web --backend opencli --browser-url "$env:AUTHORIZED_URL" 2>&1 | Tee-Object -FilePath web.log
+```
+
+在原工作台启动一次任务，若已启动则不要重复点击。若失败，请提供最后一条启动记录、耗时、异常类型及去掉本机用户名和目录的堆栈。不要发送整份 .env、密钥、Cookie 或带凭据的链接。Windows 超时清理仅针对本次任务 PID 及其子进程，不按浏览器名称结束系统进程。

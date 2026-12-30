@@ -16,13 +16,14 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 from .task_state import TaskState
 from . import runtime
 
 HOST = "127.0.0.1"
-CLI = (sys.executable, "-B", "-u", "-X", "utf8", "-m", "dev_platformsearcher.cli")
+CLI = (sys.executable, "-B", "-u", "-X", "utf8", "-m", "dev_platformsearcher.cli", "--web-worker")
 COMMANDS = {"status":"status", "budget":"budget +1", "resume":"resume",
             "export":"export", "stop":"stop"}
 
@@ -40,7 +41,8 @@ class Console:
         self.notice = "开始后会按本机配置调用模型。请只使用已授权内容。"
         self.prefill = ""
         self.metered = False
-        self.startup_timeout = None
+        self.startup_timeout = 120 if prefix == CLI else None
+        self.mode = "web"
         self.backend = backend
         self.hybrid_first = hybrid_first if backend=="hybrid" else None
         order = ("--hybrid-first", hybrid_first) if self.hybrid_first else ()
@@ -76,7 +78,8 @@ class Console:
         self.state = dict(source=self.state["source"],phase="starting",task_id="",requirement=text,
                           limit=limit,used=0,version=1,reviews=[],agents={},waiting="",message="")
         if self.startup_timeout:
-            self.startup("启动演示进程")
+            self.launched = time.monotonic()
+            self.startup("启动演示进程" if self.mode=="demo" else "启动采集进程")
             timer = threading.Timer(self.startup_timeout, self.startup_expired, args=(proc,))
             timer.daemon = True
             timer.start()
@@ -84,9 +87,12 @@ class Console:
         threading.Thread(target=self.read,args=(proc,),daemon=True).start()
 
     def startup(self, stage):
+        elapsed = time.monotonic() - self.launched
+        entry = f"{elapsed:.1f}s · {stage}"
+        self.state.setdefault("startup_log", []).append(entry)
         self.state.update(message=stage, startup_stage=stage)
         try:
-            print("[MediaScout demo]",stage,file=sys.stderr,flush=True)
+            print(f"[MediaScout {self.mode}]",entry,file=sys.stderr,flush=True)
         except (OSError, UnicodeError):
             pass  # A detached or legacy console must not stop the event reader.
 
@@ -94,11 +100,24 @@ class Console:
         with self.lock:
             if self.proc is not proc or self.state["phase"]!="starting":
                 return
-            message = f'演示启动超时（{self.startup_timeout}s）· {self.state["startup_stage"]}'
+            message = f'任务启动超时（{self.startup_timeout}s）· {self.state["startup_stage"]}'
             self.startup(message)
             self.state.update(phase="failed",error=message)
-            if proc.poll() is None:
-                proc.kill()
+        self.kill_worker(proc)
+
+    def kill_worker(self, proc):
+        if proc.poll() is not None:
+            return
+        if sys.platform=="win32" and self.mode=="web":
+            # Scope cleanup to this Popen tree, including a partially started Playwright.
+            try:
+                taskkill = Path(os.environ["SystemRoot"])/"System32/taskkill.exe"
+                subprocess.run([str(taskkill),"/PID",str(proc.pid),"/T","/F"],
+                               timeout=5,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            except (KeyError,OSError,subprocess.TimeoutExpired):
+                pass
+        if proc.poll() is None:
+            proc.kill()
 
     def submit(self, data):
         action = data.get("action")
@@ -133,12 +152,12 @@ class Console:
                 self.state.update(phase="failed",message="读取事件失败："+type(exc).__name__)
             proc.stdin.close()
         finally:
-            if self.startup_timeout:
-                self.timer.cancel()
             proc.stdout.close()
             proc.stdin.close()
             code = proc.wait()
             with self.lock:
+                if self.startup_timeout:
+                    self.timer.cancel()
                 if code or self.state["phase"] not in ("finished","failed"):
                     self.state["phase"] = "failed"
                     self.state["message"] = self.state.get("error") or f"CLI 已退出（{code}），请查看服务终端"
@@ -231,7 +250,7 @@ class Console:
             except (OSError,ValueError):
                 pass
             try:
-                proc.wait(timeout=5 if self.startup_timeout else (30 if sys.platform=="win32" else None))
+                proc.wait(timeout=5 if self.mode=="demo" or self.state["phase"]=="starting" else 30)
             except subprocess.TimeoutExpired:
                 if sys.platform=="win32" and not self.startup_timeout:
                     try:
@@ -241,7 +260,7 @@ class Console:
                         return
                     except (OSError, subprocess.TimeoutExpired):
                         pass
-                proc.kill()
+                self.kill_worker(proc)
                 proc.wait()
 
 
@@ -423,7 +442,8 @@ article p{margin:8px 0}article small{display:block}.no{background:#fcebe6;color:
 <textarea id="revision" maxlength="4000" required rows="3"></textarea></label><button class="primary">提交变更</button></form>
 <div id="wait"></div><button data-act="resume" class="primary" hidden>检查并继续</button>
 </div>
-<p id="msg" role="status"></p><div id="actions" role="alert"></div><nav id="reports"></nav>
+<p id="msg" role="status"></p>
+<details id="startup" hidden><summary>启动记录</summary><ol id="steps"></ol></details><div id="actions" role="alert"></div><nav id="reports"></nav>
 </section>
 <h2>Agent 当前活动</h2><div id="agents"></div>
 <h2>作品信息流</h2><p id="counts"></p><div id="feed"></div>
@@ -454,6 +474,8 @@ function render(s){
  $('wait').textContent=s.waiting?s.waiting+'。处理完成后请检查并继续。':'';
  document.querySelector('[data-act=resume]').hidden=!s.waiting;
  $('msg').textContent=words[s.message]||s.message||'';
+ $('startup').hidden=!s.startup_log?.length;
+ $('steps').replaceChildren(...(s.startup_log||[]).map(step=>el('li',step)));
  $('counts').textContent=s.task_id?'已浏览 '+s.used+' / '+s.limit+'　待审 '+s.pending+'　已审 '+s.reviewed+'　通过 '+s.passed:'尚未启动任务';
  $('agents').replaceChildren(...['orchestrator','collector','reviewer'].map(role=>{
   let box=el('div'),action=s.agents[role];

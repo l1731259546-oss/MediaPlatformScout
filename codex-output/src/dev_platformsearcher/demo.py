@@ -1,10 +1,6 @@
 """Two local cup illustrations, a scripted chat transport and two manual stops."""
 from contextlib import asynccontextmanager
-import asyncio
-import faulthandler
 import json
-import queue
-import threading
 import os
 import struct
 import sys
@@ -89,70 +85,13 @@ def console():
                   (sys.executable,"-B","-u","-X","utf8","-m","dev_platformsearcher.demo"))
     app.notice = ("离线演示 · 模拟响应，无模型调用或追踪。仅支持蓝色或红色茶杯。"
                   "看到蓝杯后点预算 +1，导出阶段页，改需求为「只保留红色茶杯」，复审后检查并继续，看到红杯后终止。")
+    app.mode = "demo"
     app.startup_timeout = 120
     app.prefill = BLUE
     return app
 
 
-class DemoStream:
-    """The web server already isolates this process. No nested spawn or named pipe."""
-    def __init__(self):
-        self.commands = queue.SimpleQueue()
-        self.stage = "启动演示进程"
-        self.current = None
-
-    def read_commands(self):
-        # A separate descriptor avoids blocking Python shutdown on stdin's buffer.
-        try:
-            with open(os.dup(sys.stdin.fileno()), "r", encoding="utf-8") as stream:
-                for seq, line in enumerate(stream, 1):
-                    self.commands.put((seq, line))
-        finally:
-            self.commands.put(None)
-
-    def poll(self, timeout):
-        try:
-            self.current = self.commands.get(timeout=timeout)
-            return True
-        except queue.Empty:
-            return False
-
-    def recv(self):
-        if self.current is None:
-            raise EOFError
-        return self.current
-
-    def send(self, row):
-        if row["kind"] == "started":
-            faulthandler.cancel_dump_traceback_later()
-        print(json.dumps(row, ensure_ascii=True), flush=True)
-
-    def progress(self, stage):
-        self.stage = stage
-        self.send(dict(kind="startup", stage=stage))
-
-
-def run_worker(args):
-    from .cli import serve, service_loop
-    stream = DemoStream()
-    try:
-        stream.progress("初始化事件循环")
-        if sys.stderr is not None:
-            faulthandler.dump_traceback_later(45, file=sys.stderr)
-        threading.Thread(target=stream.read_commands, daemon=True).start()
-        # Windows creates the loop's wakeup socket pair before the network guard.
-        with asyncio.Runner(loop_factory=service_loop) as runner:
-            runner.run(serve(args, stream, setup, progress=stream.progress))
-        return 0
-    except Exception as exc:
-        while isinstance(exc, BaseExceptionGroup):
-            exc = exc.exceptions[0]
-        stream.send(dict(kind="error", error=f"{stream.stage} · {type(exc).__name__}"))
-        return 1
-    finally:
-        faulthandler.cancel_dump_traceback_later()
-
-
 if __name__ == "__main__":
-    from .cli import main
-    sys.exit(main(source_factory=source, local_worker=run_worker))
+    from functools import partial
+    from .cli import main, run_web_worker
+    sys.exit(main(source_factory=source, local_worker=partial(run_web_worker, setup=setup)))
