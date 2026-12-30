@@ -8,6 +8,7 @@ import argparse
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -38,6 +39,7 @@ class Console:
         self.notice = "开始后会按本机配置调用模型。请只使用已授权内容。"
         self.prefill = ""
         self.metered = False
+        self.startup_timeout = None
         self.backend = backend
         self.hybrid_first = hybrid_first if backend=="hybrid" else None
         order = ("--hybrid-first", hybrid_first) if self.hybrid_first else ()
@@ -60,14 +62,42 @@ class Console:
             if meter.used() >= meter.limit:
                 self.state.update(message="model_limit")
                 raise RuntimeError("model_limit")
+        options = {}
+        if self.startup_timeout:
+            options["env"] = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+            if sys.platform == "win32":
+                options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         proc = subprocess.Popen([*self.prefix,*self.args,"--limit",str(limit),"--",text],
-            stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8",bufsize=1)
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8",bufsize=1,**options)
         self.task = None
         self.files = {}
         self.proc = proc
         self.state = dict(source=self.state["source"],phase="starting",task_id="",requirement=text,
                           limit=limit,used=0,version=1,reviews=[],agents={},waiting="",message="")
+        if self.startup_timeout:
+            self.startup("启动演示进程")
+            timer = threading.Timer(self.startup_timeout, self.startup_expired, args=(proc,))
+            timer.daemon = True
+            timer.start()
+            self.timer = timer
         threading.Thread(target=self.read,args=(proc,),daemon=True).start()
+
+    def startup(self, stage):
+        self.state.update(message=stage, startup_stage=stage)
+        try:
+            print("[MediaScout demo]",stage,file=sys.stderr,flush=True)
+        except (OSError, UnicodeError):
+            pass  # A detached or legacy console must not stop the event reader.
+
+    def startup_expired(self, proc):
+        with self.lock:
+            if self.proc is not proc or self.state["phase"]!="starting":
+                return
+            message = f'演示启动超时（{self.startup_timeout}s）· {self.state["startup_stage"]}'
+            self.startup(message)
+            self.state.update(phase="failed",error=message)
+            if proc.poll() is None:
+                proc.kill()
 
     def submit(self, data):
         action = data.get("action")
@@ -95,12 +125,15 @@ class Console:
                     continue
                 row = json.loads(line)
                 with self.lock:
-                    self.apply(row)
+                    if not self.startup_timeout or self.state["phase"] != "failed":
+                        self.apply(row)
         except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
             with self.lock:
                 self.state.update(phase="failed",message="读取事件失败："+type(exc).__name__)
             proc.stdin.close()
         finally:
+            if self.startup_timeout:
+                self.timer.cancel()
             proc.stdout.close()
             proc.stdin.close()
             code = proc.wait()
@@ -113,7 +146,13 @@ class Console:
     def apply(self,row):
         s = self.state
         kind,d = row["kind"],row.get("data",{})
+        if kind=="startup" and self.startup_timeout:
+            self.startup(row["stage"])
+            return
         if kind=="started":
+            if self.startup_timeout:
+                self.timer.cancel()
+                self.startup("工作流已启动")
             self.task = TaskState.open(self.root,row["task_id"])
             s.update(phase="running",task_id=self.task.task_id)
         if "sequence" in row:
@@ -145,6 +184,8 @@ class Console:
             s.update(phase="failed" if d["reason"]=="failed" else "finished",
                      waiting="",message=d.get("error") or d["reason"],agents={})
         elif kind=="error":
+            if self.startup_timeout:
+                self.startup(row["error"])
             s.update(phase="failed",error=row["error"],message=row["error"])
 
     def add_card(self,d):
@@ -188,7 +229,11 @@ class Console:
                 print("stop",file=proc.stdin,flush=True)
             except (OSError,ValueError):
                 pass
-            proc.wait()
+            try:
+                proc.wait(timeout=5 if self.startup_timeout else None)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 class Handler(BaseHTTPRequestHandler):

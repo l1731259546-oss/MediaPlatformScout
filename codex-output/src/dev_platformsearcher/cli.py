@@ -409,10 +409,12 @@ def command(service, line):
     raise ValueError("status | budget N/+N/-N | revise JSON | resume | stop")
 
 
-def _build_service(args, task, cfg, calls):
+def _build_service(args, task, cfg, calls, progress=None):
     # This import loads the agent framework. Browser workers do it off the service loop.
     from .intervention import Intervention
     from .observability import TaskTrace
+    if progress:
+        progress("初始化三角色")
     if getattr(args,"browser_url",None):
         from .browser_session import AccessRestricted
         class BrowserService(Intervention):
@@ -432,11 +434,13 @@ def _build_service(args, task, cfg, calls):
                                trace=trace, on_call=calls.append if args.dev else None)
 
 
-async def serve(args, pipe, setup):
+async def serve(args, pipe, setup, *, progress=None):
     if setup:
         setup()
     from .config import load_config
     from .task_state import TaskState
+    if progress:
+        progress("创建任务数据库")
     cfg = load_config()
     task = TaskState.create(args.root,args.requirement,args.limit)
     calls = []
@@ -456,7 +460,11 @@ async def serve(args, pipe, setup):
         else:
             factory = getattr(args,"source_factory",None)
             source = None if factory else feed(args.feed)
-            service = _build_service(args,task,cfg,calls)
+            if progress:
+                progress("加载 Agent 框架")
+            service = _build_service(args,task,cfg,calls,progress) if progress else _build_service(args,task,cfg,calls)
+            if progress:
+                progress("启动工作流")
             await _run_service(args,pipe,service,cfg,source,factory)
     if args.dev:
         pipe.send(dict(kind="usage",calls=[dict(id=str(c.run_id),role=c.role,
@@ -574,7 +582,7 @@ def display(row, machine):
           +(" 超时" if row["late"] else ""),flush=True)
 
 
-def main(argv=None, *, worker_setup=None, source_factory=None, packaged=False):
+def main(argv=None, *, worker_setup=None, source_factory=None, packaged=False, local_worker=None):
     """A trusted pilot launcher may supply a picklable async context manager factory."""
     parser = argparse.ArgumentParser(description="已授权浏览器或 JSON 信息流任务。运行中可输入 status、budget、revise、resume、export、stop")
     parser.add_argument("requirement")
@@ -607,6 +615,8 @@ def main(argv=None, *, worker_setup=None, source_factory=None, packaged=False):
     if packaged:
         from .launcher import preflight
         print(preflight(args.backend if args.browser_url else None),file=sys.stderr)
+    if local_worker is not None:
+        return local_worker(args)
     ctx = mp.get_context("spawn")
     client,server = ctx.Pipe()
     proc = ctx.Process(target=worker,args=(args,server,worker_setup))

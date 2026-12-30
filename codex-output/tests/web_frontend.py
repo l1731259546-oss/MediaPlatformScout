@@ -100,6 +100,23 @@ def backend_checks():
     print("PASS backend routing 4/4",flush=True)
 
 
+def stalled_demo():
+    app = demo.console()
+    app.prefix = (sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)")
+    app.startup_timeout = .3
+    try:
+        app.submit(dict(action="start", requirement=demo.BLUE, limit=2))
+        until = time.monotonic()+8
+        while time.monotonic()<until and json.loads(app.snapshot())["busy"]:
+            time.sleep(.05)
+        state = json.loads(app.snapshot())
+        assert not state["busy"] and state["phase"]=="failed", state
+        assert "启动超时" in state["message"] and "启动演示进程" in state["message"]
+        print("PASS simulated startup timeout, child reaped", flush=True)
+    finally:
+        app.close()
+
+
 def run():
     backend_checks()
     root = ROOT/uuid4().hex
@@ -111,6 +128,7 @@ def run():
     feed.write_text(json.dumps([[item(1,"蓝色")],{"wait":"人工验证"},
                                 [item(2,"红色")],{"wait":"再次确认"}]))
     if DEMO:
+        stalled_demo()
         from dev_platformsearcher import launcher
         with patch.object(web,"serve") as entry:
             assert launcher.main(["demo"])==0
@@ -179,6 +197,8 @@ def run():
         send("start",requirement=c06.V1,limit=2)
         send("start",409,requirement=c06.V1,limit=2)
         s=wait(lambda s:s["waiting"] and len(s["reviews"])==1)
+        if DEMO:
+            assert s["startup_stage"]=="工作流已启动"
         assert s["used"]==1 and s["reviews"][0]["decision"]=="通过"
         assert set(s["agents"])=={"collector","orchestrator","reviewer"}
         send("budget",409)  # stale task id
