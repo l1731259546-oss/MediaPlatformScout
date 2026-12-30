@@ -1,0 +1,14 @@
+# Copy to ~/.config/mediascout/config.toml with permissions 0600.
+# Real tasks stay disabled until explicitly authorized and configured.
+[env]
+MPS_MODEL_LIMIT = 0
+MPS_BUDGET_ID = "default"
+MPS_BROWSER_PROFILE = "default"
+MPS_ORCHESTRATOR_MODEL = "openai:qwen3.6-flash"
+MPS_COLLECTOR_MODEL = "openai:qwen3.6-flash"
+MPS_REVIEWER_MODEL = "openai:qwen3.6-flash"
+LANGSMITH_TRACING = false
+# OPENAI_BASE_URL = "https://your-endpoint.invalid/v1"
+# Set OPENAI_API_KEY and optional LANGSMITH_API_KEY privately.
+# MPS_TOOLS_DIR = "/absolute/path/to/tools"
+# MPS_PROXY_CA_FILE = "/absolute/path/to/approved-proxy-ca.pem"

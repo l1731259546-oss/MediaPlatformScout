@@ -20,7 +20,9 @@ from .config import ConfigError, ModelConfig
 from .models import ModelCall, create_model
 from .orchestrator import SkillDelegationError, _check_openai_endpoint
 
-_SKILL_ROOT = Path(__file__).resolve().parents[2] / "skills" / "collector"
+from .runtime import skills
+
+_SKILL_ROOT = skills()
 _MOUNT = "/skills/collector/"
 
 _PROMPT = """你是 Collector。根据 Orchestrator 的当前任务、平台授权、剩余浏览额度和材料要求探索作品。

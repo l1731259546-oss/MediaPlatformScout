@@ -76,6 +76,7 @@ if __name__ == "__main__":
     raise SystemExit(0)
 
 
+from . import runtime
 from .browser_session import BrowserSession, WaitingForUser
 from .task_state import BudgetExhausted, WorkKey
 from .work_store import WorkStore
@@ -119,7 +120,7 @@ class BrowserUseExecutor:
         if not self.platform:
             raise ValueError("缺少平台标识")
         self.landing, self.origin = landing, _origin(landing)
-        self.python = python or _driver_python(Path(__file__).resolve().parents[2]/"tools/browser-use/.venv", sys.platform)
+        self.python = python or runtime.driver()
         self.operations: list[Operation] = []
         self._lock = asyncio.Lock()
         self._process = self._tmp = None
@@ -167,7 +168,8 @@ class BrowserUseExecutor:
     async def _start(self, page):
         if len(page.context.pages) != 1 or self.session.config.max_tabs < 2:
             raise BrowserUseError("bootstrap_needs_one_free_slot")
-        root = Path(__file__).resolve().parents[3]/".scratch/tmp"
+        root = runtime.location("data")/"tmp"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._tmp = TemporaryDirectory(dir=root)
         env = dict(PATH=os.environ.get("PATH",""), HOME=self._tmp.name, TMPDIR=self._tmp.name,
                    BH_RUNTIME_DIR=self._tmp.name, BH_AGENT_WORKSPACE=self._tmp.name, PYTHON_DOTENV_DISABLED="1",
