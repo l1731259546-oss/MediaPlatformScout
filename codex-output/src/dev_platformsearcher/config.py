@@ -124,7 +124,7 @@ def _browser(env: Mapping[str, str]) -> BrowserConfig:
     tabs = _limit(env, "MPS_BROWSER_MAX_TABS", 2)
     if tabs > 2:
         raise _error("MPS_BROWSER_MAX_TABS", "最多允许两个活动标签页")
-    return BrowserConfig(Path.home() / ".mediaplatformscout" / "profiles" / profile, tabs)
+    return BrowserConfig(Path(env.get("MPS_HOME") or Path.home()/".mediaplatformscout").expanduser().resolve() / "profiles" / profile, tabs)
 
 
 @dataclass(frozen=True, slots=True)

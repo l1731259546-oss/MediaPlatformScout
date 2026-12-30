@@ -14,6 +14,8 @@ import sys
 import threading
 import time
 
+from . import runtime, quota
+
 REFRESH_MS = 1000
 POLL = .05
 PILOT_BACKEND = "opencli"
@@ -262,7 +264,6 @@ async def browser_pages(args, service, cfg):
     from .collection import Listing
     from .task_state import WorkKey
     from .workflow import WaitingForUser
-    tools = Path(__file__).resolve().parents[2]/"tools"
     origin = urlsplit(args.browser_url)
     landing = origin._replace(path="/", query="", fragment="").geturl()
     platform, = args.platform
@@ -278,7 +279,7 @@ async def browser_pages(args, service, cfg):
                 pass
             drivers["opencli"] = OpenDriver(session,service.store,**options,
                                              session_navigation=origin.hostname=="unsplash.com",
-                                             executable=_opencli_path(tools,sys.platform))
+                                             executable=runtime.opencli())
         if args.backend != "opencli":
             from .browser_use_executor import BrowserUseExecutor
             class UseDriver(_CaptureMedia, BrowserUseExecutor):
@@ -443,7 +444,7 @@ async def serve(args, pipe, setup):
     async with AsyncExitStack() as sessions:
         if getattr(args,"browser_url",None):
             from .browser_session import BrowserSession
-            extension = Path(__file__).resolve().parents[2]/"tools/opencli-extension"
+            extension = runtime.extension()
             browser = BrowserSession(cfg.browser, expose_cdp=args.backend!="opencli",
                 extension_dir=extension if args.backend!="browser-use" else None)
             # Keep Playwright on the service loop. Join startup before closing its stack,
@@ -500,6 +501,10 @@ async def _run_service(args,pipe,service,cfg,source,factory):
 
     async def controls(run):
         while not run.done():
+            if quota.exhausted.is_set():
+                state = service.query()
+                if state["running"] and not state["terminating"]:
+                    service.terminate()
             if not await asyncio.to_thread(pipe.poll,POLL):
                 continue
             try:
@@ -570,7 +575,7 @@ def display(row, machine):
           +(" 超时" if row["late"] else ""),flush=True)
 
 
-def main(argv=None, *, worker_setup=None, source_factory=None):
+def main(argv=None, *, worker_setup=None, source_factory=None, packaged=False):
     """A trusted pilot launcher may supply a picklable async context manager factory."""
     parser = argparse.ArgumentParser(description="已授权浏览器或 JSON 信息流任务。运行中可输入 status、budget、revise、resume、export、stop")
     parser.add_argument("requirement")
@@ -583,7 +588,7 @@ def main(argv=None, *, worker_setup=None, source_factory=None):
     parser.add_argument("--login-cookie",help="混用交接核对的登录 Cookie 名，不传值")
     parser.add_argument("--platform",action="append",default=[])
     parser.add_argument("--backend",choices=(PILOT_BACKEND,),default=PILOT_BACKEND)
-    parser.add_argument("--root",type=Path,default=Path("tasks"))
+    parser.add_argument("--root",type=Path,default=runtime.tasks() if packaged else Path("tasks"))
     parser.add_argument("--dev",action="store_true")
     parser.add_argument("--json",action="store_true")
     args = parser.parse_args(argv)
@@ -600,6 +605,9 @@ def main(argv=None, *, worker_setup=None, source_factory=None):
         parser.error("混用需要 --browser-url")
     if args.limit<0 or (source_factory is None and args.feed and not args.feed.is_file()):
         parser.error("请指定非负浏览额度和有效的模拟信息流文件")
+    if packaged:
+        from .launcher import preflight
+        print(preflight(args.backend if args.browser_url else None),file=sys.stderr)
     ctx = mp.get_context("spawn")
     client,server = ctx.Pipe()
     proc = ctx.Process(target=worker,args=(args,server,worker_setup))

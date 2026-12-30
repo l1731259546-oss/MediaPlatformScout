@@ -233,12 +233,12 @@ class BrowserSession:
             try:
                 self._proxy = BrowserProxy.from_env()
                 if self._proxy:
-                    # Only authenticated proxy sessions use the approved UA and TLS exception.
+                    # Only authenticated proxy sessions use the approved UA. Verify destination TLS.
                     # Playwright otherwise forces loopback through the upstream too.
                     # OpenCLI Bridge must reach the local daemon via HTTP and WS.
                     options.update(proxy={"server":await self._proxy.start(),
                                           "bypass":"127.0.0.1,localhost,[::1]"},
-                                   user_agent=PROXY_USER_AGENT, ignore_https_errors=True)
+                                   user_agent=PROXY_USER_AGENT)
                 executable = self._executable or shutil.which("google-chrome") or shutil.which("chromium")
                 if self._extension is not None:
                     executable = self._executable  # Default to Playwright Chromium for unpacked extensions.

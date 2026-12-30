@@ -12,7 +12,7 @@ from .work_store import WorkStore
 
 PUBLISH_MS = 1000
 REFRESH_SECONDS = 1
-REASONS = {"budget":"浏览额度已用完","source_exhausted":"探索已结束","terminated":"用户已终止",
+REASONS = {"model_limit":"模型请求额度已用完","budget":"浏览额度已用完","source_exhausted":"探索已结束","terminated":"用户已终止",
            "cancelled":"任务已取消","failed":"执行失败"}
 STYLE = """
 body{margin:auto;max-width:760px;padding:4vw;background:#f5f4ef;color:#183732;

@@ -55,3 +55,22 @@ large_tool_results/
 build/
 *.egg-info/
 codex-output/tools/*.zip
+
+# MediaScout releases and local state
+/codex-output/tasks/
+/codex-output/tasks-*/
+/codex-output/dist/
+/codex-output/tools/vnc/
+.venv-*/
+.mediascout/
+.mediaplatformscout/
+profiles/
+*.whl
+*.tar.gz
+*.crt
+/codex-output/config.toml
+/codex-output/venv/
+/codex-output/runtimes/
+/codex-output/releases/
+/codex-output/profile/
+/codex-output/tasks_*/

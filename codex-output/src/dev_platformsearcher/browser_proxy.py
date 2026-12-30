@@ -41,6 +41,8 @@ class BrowserProxy:
         self._host = host
         self._port = port
         self._tls = ssl.create_default_context() if tls else None
+        if tls and os.getenv("MPS_PROXY_CA_FILE"):
+            self._tls.load_verify_locations(cafile=os.environ["MPS_PROXY_CA_FILE"])
         self._auth = auth
         self._clients = {}
         self._server = None
