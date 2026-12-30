@@ -38,13 +38,13 @@ def test(stall,fail):
     root = c11.CODE.parent/".scratch/tmp/web-startup"/uuid4().hex/"opencli"
     root.mkdir(parents=True)
     os.environ.update(LANGSMITH_TRACING="false",LANGCHAIN_TRACING_V2="false")
-    app = web.Console(root,["--browser-url",c11.BASE+"page0","--platform","fixture"])
+    app = web.Console(root,["--browser-url","https://wrong.invalid/","--platform","fixture"])
     assert app.startup_timeout==120 and app.prefix[-1]=="--web-worker"
     app.prefix = (*app.prefix[:-3],str(Path(__file__).resolve()),"--child",
                   "stall" if stall else "error" if fail else "normal",app.prefix[-1])
     start = time.monotonic()
     try:
-        app.submit(dict(action="start", requirement=c11.REQUEST,limit=3))
+        app.submit(dict(action="start", requirement=c11.REQUEST,limit=3,browser_url=c11.BASE+"page0"))
         proc = app.proc
         while time.monotonic()-start < 145:
             state = json.loads(app.snapshot())

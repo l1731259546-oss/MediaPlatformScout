@@ -87,6 +87,7 @@ def backend_checks():
         with patch.object(sys,"argv",["web",*flags]), patch.object(web,"serve") as serve:
             web.main()
         app=serve.call_args.args[0]
+        assert app.target==""
         assert app.args[app.args.index("--backend")+1]==backend
         if initial:
             assert app.args[app.args.index("--hybrid-first")+1]==initial
@@ -186,7 +187,38 @@ def run():
     def send(action,code=202,**kw):
         request("/api/command",dict(action=action,task_id=task,**kw),code)
     try:
+        try:
+            for initial in ("","https://example.invalid/search?q=red&size=3"):
+                with patch.object(web,"serve") as entry:
+                    web.main(["--browser-url",initial] if initial else [])
+                browser = server.app = entry.call_args.args[0]
+                browser.metered = True
+                token=browser.token
+                form=request("/").decode()
+                assert 'id="target" type="url" required' in form and "8766/start" not in form
+                assert 'value="'+initial.replace("&","&amp;")+'"' in form
+                with patch("subprocess.Popen") as popen, patch("dev_platformsearcher.quota.Budget") as meter:
+                    invalid=[None,"","  ","file:///test","https://u:p@bad.invalid","http://","https://x:99999","https://x y"]
+                    for value in invalid:
+                        raw=request("/api/command",dict(action="start",requirement="模拟测试",limit=3,browser_url=value),400)
+                        assert "请填写" in json.loads(raw)["error"]
+                    if not initial:
+                        send("start",400,requirement="模拟测试",limit=3)
+                    assert not json.loads(request("/api/state"))["busy"]
+                    popen.assert_not_called()
+                    meter.assert_not_called()
+                with patch("subprocess.Popen",side_effect=OSError("dry-run")) as popen:
+                    browser.metered=False
+                    changed="https://scout.invalid/作品?q=1&n=2"
+                    send("start",409,requirement="模拟测试",limit=3,browser_url=changed)
+                    argv=popen.call_args.args[0]
+                    assert argv[argv.index("--browser-url")+1]==changed and initial not in argv
+            print("PASS URL form, prefill, override, invalid input blocks process and budget")
+        finally:
+            server.app=app
+            token=""
         page=request("/").decode()
+        assert 'id="target"' not in page
         assert all(word in page for word in ("开始采集","改需求","预算 +1","检查并继续","导出阶段页",
                                            "终止","作品信息流","/api/state","/api/command"))
         request("/api/command",{},403)

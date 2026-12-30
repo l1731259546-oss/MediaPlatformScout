@@ -1,5 +1,5 @@
 """Local Scout console. Run: uv run python -m dev_platformsearcher.web_frontend
-Default http://127.0.0.1:8765/ uses OpenCLI with the manual fixture on port 8766.
+Default http://127.0.0.1:8765/ uses OpenCLI. Enter an authorized list URL before starting.
 Select --backend opencli|browser-use|hybrid and optionally --hybrid-first opencli|browser-use.
 Override --port, --root, --platform and --browser-url or --feed at server startup.
 Starting a task runs the configured CLI models. One active task per server.
@@ -30,6 +30,25 @@ COMMANDS = {"status":"status", "budget":"budget +1", "resume":"resume",
             "export":"export", "stop":"stop"}
 
 
+class TargetError(ValueError):
+    pass
+
+
+def target_url(value):
+    if not isinstance(value,str) or not value.strip():
+        raise TargetError("请填写目标站点地址，任务尚未启动。")
+    value = value.strip()
+    try:
+        site = urlsplit(value)
+        if (len(value)<=4096 and not re.search(r"[\\\s\x00-\x1f\x7f]",value)
+                and site.scheme in ("http","https") and site.hostname
+                and site.username is None and site.port != 0):
+            return value
+    except ValueError:
+        pass
+    raise TargetError("请填写完整的 HTTP 或 HTTPS 列表页地址，不要包含账号或密码。")
+
+
 def requirement(data):
     value = data.get("requirement")
     if not isinstance(value, str) or not 1 <= len(value.strip()) <= 4000 or "\0" in value:
@@ -49,6 +68,7 @@ class Console:
         self.backend = backend
         self.hybrid_first = hybrid_first if backend=="hybrid" else None
         order = ("--hybrid-first", hybrid_first) if self.hybrid_first else ()
+        self.target = source[1] if source[0]=="--browser-url" else None
         self.args = (*source, "--backend", backend, *order, "--root", str(self.root), "--json")
         self.prefix = prefix
         self.lock = threading.Lock()
@@ -58,11 +78,17 @@ class Console:
         self.state = dict(phase="idle",source=redact(source[1]) if source[0]=="--browser-url" else source[1],task_id="",reviews=[],agents={})
 
     def start(self, data):
+        args = self.args
+        source = self.state["source"]
+        if self.target is not None:
+            url = target_url(data.get("browser_url",self.target))
+            args = ("--browser-url",url,*self.args[2:])
+            source = redact(url)
         limit = data.get("limit")
         if type(limit) is not int or not 1 <= limit <= 2147483647:
             raise ValueError
         text = requirement(data)
-        if self.args[:2]==("--browser-url","http://127.0.0.1:8766/start"):
+        if args[:2]==("--browser-url","http://127.0.0.1:8766/start"):
             try:
                 with socket.create_connection(("127.0.0.1",8766), timeout=1):
                     pass
@@ -81,12 +107,12 @@ class Console:
             options["env"] = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
             if sys.platform == "win32":
                 options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        proc = subprocess.Popen([*self.prefix,*self.args,"--limit",str(limit),"--",text],
+        proc = subprocess.Popen([*self.prefix,*args,"--limit",str(limit),"--",text],
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8",bufsize=1,**options)
         self.task = None
         self.files = {}
         self.proc = proc
-        self.state = dict(source=self.state["source"],phase="starting",task_id="",requirement=text,
+        self.state = dict(source=source,phase="starting",task_id="",requirement=text,
                           limit=limit,used=0,version=1,reviews=[],agents={},waiting="",message="")
         if self.startup_timeout:
             self.launched = time.monotonic()
@@ -313,8 +339,14 @@ class Handler(BaseHTTPRequestHandler):
                 if (re.fullmatch("[a-f0-9]{32}",name) and not page.parent.is_symlink()
                         and not page.is_symlink() and page.is_file()):
                     links.append(f'<p><a target="_blank" rel="noopener" href="/history/{name}">{name}</a></p>')
+            field = "" if app.target is None else (
+                '<label for="target">目标站点地址（必填）</label>'
+                f'<input id="target" type="url" required maxlength="4096" value="{escape(app.target)}" '
+                'placeholder="https://…  粘贴已授权的搜索结果或作品列表页地址" autocomplete="off" spellcheck="false">'
+                '<small>请使用完整的 HTTP 或 HTTPS 地址。采集需求不会自动生成网址。</small>')
             body = (PAGE.replace("__TOKEN__",app.token).replace("__HISTORY__","".join(links))
-                    .replace("__PREFILL__",escape(app.prefill)).replace("__NOTICE__",escape(app.notice)))
+                    .replace("__PREFILL__",escape(app.prefill)).replace("__NOTICE__",escape(app.notice))
+                    .replace("__TARGET__",field))
             return self.reply(200,body.encode(),"text/html; charset=utf-8")
         prior = re.fullmatch(r"/history/([a-f0-9]{32})",self.path)
         if prior:
@@ -344,6 +376,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data,dict):
                 raise ValueError
             app.submit(data)
+        except TargetError as exc:
+            return self.reply(400,json.dumps({"error":str(exc)}).encode())
         except ValueError:
             return self.reply(400)
         except (RuntimeError,OSError):
@@ -387,7 +421,7 @@ def main(argv=None, *, packaged=False):
     parser.add_argument("--hybrid-first", choices=("opencli","browser-use"))
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--preset",choices=("unsplash",),help="Unsplash 红色城堡试点")
-    source.add_argument("--browser-url",default="http://127.0.0.1:8766/start")
+    source.add_argument("--browser-url",help="预填目标列表页地址，可在页面修改")
     source.add_argument("--feed",type=Path)
     args = parser.parse_args(argv)
     if args.preset=="unsplash":
@@ -403,10 +437,10 @@ def main(argv=None, *, packaged=False):
             parser.error("找不到信息流文件")
         options = ["--feed",str(args.feed.resolve())]
     else:
-        site = urlsplit(args.browser_url)
-        if site.scheme not in ("http","https") or not site.hostname or site.username is not None:
-            parser.error("请使用不含凭据的授权列表地址")
-        options = ["--browser-url",args.browser_url]
+        try:
+            options = ["--browser-url",target_url(args.browser_url) if args.browser_url else ""]
+        except TargetError as exc:
+            parser.error(str(exc))
     if args.platform:
         options.extend(["--platform",args.platform])
     app = Console(args.root,options,backend=args.backend,hybrid_first=args.hybrid_first or "opencli")
@@ -427,7 +461,7 @@ header{justify-content:space-between;margin-bottom:24px}header strong{font-size:
 header strong:before{content:'◈';color:#008568;margin-right:8px}h1{font-size:26px;margin:0 0 16px}h2{font-size:18px;margin:25px 0 12px}
 section,article{background:white;border:1px solid #dae1d9;border-radius:16px;padding:22px}
 label,small,#source{font-size:13px;color:#576e66}input,textarea,button{font:inherit;border:1px solid #cad7cf;border-radius:9px;padding:10px 15px;color:inherit;background:white}
-input{width:110px}textarea{width:100%;display:block;resize:vertical;margin:6px 0 14px}button{cursor:pointer;font-weight:600}
+input{width:110px}#target{display:block;width:100%;margin:6px 0}#target+small{display:block;margin-bottom:14px}textarea{width:100%;display:block;resize:vertical;margin:6px 0 14px}button{cursor:pointer;font-weight:600}
 button:disabled{opacity:.45;cursor:default}button:hover:enabled{border-color:#008568}
 .primary{background:#12634f;color:white;border-color:#12634f}.danger{color:#a03e32}
 #phase,.tag{padding:4px 12px;border-radius:30px;background:#e2f3e9;color:#16644f;font-size:13px}
@@ -445,6 +479,7 @@ article p{margin:8px 0}article small{display:block}.no{background:#fcebe6;color:
 <section>
 <h1>采集工作台</h1>
 <form id="form">
+__TARGET__
 <label for="req">采集需求</label>
 <textarea required id="req" rows="3" maxlength="4000" placeholder="想收集什么作品？描述筛选条件和希望保留的内容。">__PREFILL__</textarea>
 <div class="row"><label>浏览上限 <input id="limit" required type="number" min="1" max="2147483647" value="3"></label>
@@ -484,12 +519,13 @@ function render(s){
  $('phase').textContent=s.waiting?'等待人工操作':phases[s.phase];
  $('start').disabled=s.busy||pending;
  $('req').disabled=$('limit').disabled=s.busy;
+ if(target)target.disabled=s.busy||pending;
  $('controls').hidden=!running;
  $('current').textContent='版本 '+s.version+' · '+s.requirement;
  const backendName={'opencli':'OpenCLI','browser-use':'Browser Use'};
  const route=s.handoff?backendName[s.handoff.source]+' → '+backendName[s.handoff.target]+' ('+s.handoff.outcome+')':'起始 '+backendName[s.hybrid_first];
  const backend=s.source==='demo'?'离线演示':s.backend==='hybrid'?'Hybrid · '+route:backendName[s.backend];
- $('source').textContent=backend+' · '+s.source+(s.task_id?' · '+s.task_id:'');
+ $('source').textContent=backend+(s.source?' · '+s.source:'')+(s.task_id?' · '+s.task_id:'');
  $('wait').textContent=s.waiting?s.waiting+'。处理完成后请检查并继续。':'';
  document.querySelector('[data-act=resume]').hidden=!s.waiting;
  $('msg').textContent=words[s.message]||s.message||'';
@@ -532,11 +568,34 @@ async function send(action,extra={}){
  try{
   const res=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-Scout':'__TOKEN__'},
     body:JSON.stringify({action,task_id:state.task_id,...extra})});
-  if(!res.ok){$('actions').textContent=res.status===400?'请检查需求和浏览上限':'任务状态已变化或请求被拒绝，请刷新后重试';return false}
+  if(!res.ok){
+   const detail=await res.json().catch(()=>({}));
+   $('actions').textContent=detail.error||(res.status===400?'请检查需求和浏览上限':'任务状态已变化或请求被拒绝，请刷新后重试');
+   return false
+  }
   return true
  }catch{$('actions').textContent='连接异常，请先核对任务状态'}finally{pending=false}
 }
-$('form').onsubmit=e=>{e.preventDefault();send('start',{requirement:$('req').value,limit:$('limit').valueAsNumber})};
+const target=$('target');
+if(target){
+ target.oninput=()=>{target.setCustomValidity('');$('actions').textContent=''};
+ target.oninvalid=()=>{$('actions').textContent=target.value.trim()?'请输入完整的 HTTP 或 HTTPS 列表页地址。':'请填写目标站点地址，任务尚未启动。'};
+}
+$('form').onsubmit=e=>{
+ e.preventDefault();
+ const data={requirement:$('req').value,limit:$('limit').valueAsNumber};
+ if(target){
+  data.browser_url=target.value.trim();
+  try{
+   const u=new URL(data.browser_url);
+   if(!/^https?:\/\//i.test(data.browser_url)||u.username||u.password||/[\s\\]/.test(data.browser_url))throw Error();
+  }catch{
+   target.setCustomValidity('请填写完整的 HTTP 或 HTTPS 列表页地址，不要包含账号或密码。');
+   target.reportValidity();return
+  }
+ }
+ send('start',data)
+};
 $('edit').onclick=()=>{$('revision').value=state.requirement;$('change').hidden=!$('change').hidden};
 $('change').onsubmit=async e=>{e.preventDefault();if(await send('revise',{requirement:$('revision').value}))$('change').hidden=true};
 document.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>{if(b.dataset.act!=='stop'||confirm('确定终止当前采集？'))send(b.dataset.act)});

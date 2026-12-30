@@ -82,7 +82,7 @@ mediascout web --browser-url "$AUTHORIZED_URL" --backend hybrid --hybrid-first o
 mediascout cli --help
 ```
 
-unsplash 预设固定为 red-castle 搜索页。web 一次一个任务。doctor 检查组件文件和版本，不能代替真实接管。TLS 始终校验目标证书，MPS_PROXY_CA_FILE 仅用于 HTTPS 上游代理连接。若代理重签目标证书，需单独在目标浏览器信任库安装获批准的 CA，证书错误时停止。
+unsplash 预设会预填 red-castle 搜索页，可在工作台修改。web 一次一个任务。doctor 检查组件文件和版本，不能代替真实接管。TLS 始终校验目标证书，MPS_PROXY_CA_FILE 仅用于 HTTPS 上游代理连接。若代理重签目标证书，需单独在目标浏览器信任库安装获批准的 CA，证书错误时停止。
 
 ## Windows 本地运行（NewWay 源码，PowerShell）
 
@@ -128,11 +128,17 @@ uv run python -B tests/windows_compat.py --browser opencli
 uv run python -B tests/windows_compat.py --browser browser-use
 ```
 
-经批准的真实任务才使用下列入口。将 AUTHORIZED_URL 设为有权限访问的作品列表地址。
+### 真实 Web 工作台填写目标地址
+
+经批准的真实任务才使用下列入口。无需在启动时指定站点。
 
 ```powershell
-uv run mediascout web --backend opencli --browser-url "$env:AUTHORIZED_URL"
+uv run mediascout web --backend opencli
 ```
+
+打开 http://127.0.0.1:8765/，在“目标站点地址”中粘贴获准访问的搜索结果或作品列表页完整 URL，再填写采集需求和浏览上限。地址默认空白，必填，支持 HTTP 和 HTTPS，请勿在链接中包含凭据或访问令牌。空白或无效地址会在启动子进程和扣模型额度前被拒绝。地址与自然语言需求是两个独立字段，输入“Pinterest 找红色城堡”不会自动生成目标网址。
+
+可选启动参数 `--browser-url "$env:AUTHORIZED_URL"` 和 `--preset unsplash` 只用于预填。开始前可编辑，清空后不能启动。本次任务按提交时的地址运行，运行中锁定地址，结束后可以为下一任务修改。Demo 和显式 --feed 使用各自的数据源，不显示此输入框。
 
 切换执行器时先关闭旧工作台，将 --backend 改为 browser-use 或 hybrid。混用可附加 --hybrid-first opencli。工作台依旧只监听本机。使用完整 dist 发行目录时，安装命令为 `py -3.12 dist/install_release.py .\releases\scout`，验装加 --verify，启动用 `.\releases\scout\Scripts\mediascout.exe demo`。发行形态与源码版的工具目录不同，按需指定 MPS_TOOLS_DIR。
 
@@ -170,6 +176,6 @@ uv run mediascout diagnose --root "D:\Scout\tasks" --task "<32位任务ID>"
 
 “工作流已启动”之后的错误应结合运行阶段、异常消息和调用栈定位。页面会展开启动记录，终端出同一份脱敏诊断。堆栈只含文件名、行号和函数，不收集局部变量或源码。仅回传核对过的诊断段落，勿外发 SQLite、完整日志或凭据。
 
-Web 的列表地址来自启动参数。只输入“Pinterest 找红色城堡”不会自动替换列表 URL。若未指定 --browser-url 或 --preset，默认使用本地模拟站 127.0.0.1:8766/start。该站不可达时现在会在启动模型之前提示。若旧记录显示的是不同地址，请按实际报错判断。原站点的登录和限制处理规则保持不变。
+旧版未指定地址时会误连 127.0.0.1:8766。新版已移除此默认值。只有明确指定本地模拟站地址的测试才会使用它。遇到旧记录中的 ERR_CONNECTION_REFUSED，请关闭旧服务，更新代码后重新启动并刷新页面，确认目标站点地址输入框已出现。原站点的登录和限制处理规则保持不变。
 
 复核诊断链路可执行 `uv run python -B tests/web_startup.py --error`。它在模拟站注入导航错误，测试通过时任务本身应显示 failed、0/3，断言阶段、异常类型、消息、栈和脱敏。用不带 --error 的同一命令验证正常流程。
