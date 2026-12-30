@@ -1,4 +1,4 @@
-"""Linux pilot entry point. No automatic downloads, credentials or model calls."""
+"""MediaScout entry point. No automatic downloads, credentials or model calls."""
 import argparse
 from importlib.metadata import PackageNotFoundError, distribution
 import tomllib
@@ -16,17 +16,20 @@ from . import runtime
 def components(backend):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
-        chromium = Path(pw.chromium.executable_path)
-    checks = {"display":bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")),
-              "chromium":os.access(chromium,os.X_OK)}
+        chromium = runtime.directory("MPS_CHROMIUM_BIN", pw.chromium.executable_path)
+    checks = {"display":runtime.desktop_available(),
+              "chromium":chromium.is_file() and os.access(chromium,os.X_OK)}
     if backend != "browser-use":
         extension = runtime.extension()
-        package = runtime.opencli().parent.parent/"@jackwener/opencli/package.json"
-        node = shutil.which("node")
+        binary = runtime.opencli()
+        package = runtime.node_package(binary)/"package.json"
+        if sys.platform=="win32" and binary.suffix.lower()!=".exe":
+            binary = package.parent/"dist/src/main.js"
+        node = shutil.which("node.exe" if sys.platform=="win32" else "node")
         checks["node"] = bool(node and tuple(map(int,subprocess.check_output(
-            [node,"--version"],text=True).strip().lstrip("v").split("."))) >= (20,18,1))
-        checks["opencli-2.2.0"] = (os.access(runtime.opencli(),os.X_OK) and package.is_file()
-            and json.loads(package.read_text())["version"]=="2.2.0")
+            [node,"--version"],text=True,timeout=10).strip().lstrip("v").split("."))) >= (20,18,1))
+        checks["opencli-2.2.0"] = (binary.is_file() and os.access(binary,os.X_OK) and package.is_file()
+            and json.loads(package.read_text(encoding="utf-8-sig"))["version"]=="2.2.0")
         checks["bridge"] = all((extension/name).is_file() for name in ("manifest.json","dist/background.js"))
     if backend != "opencli":
         driver = runtime.driver()
@@ -65,11 +68,13 @@ def doctor(args):
         print(name,"free_MiB",shutil.disk_usage(path).free//2**20)
     try:
         with socket.socket() as s:
-            s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            runtime.exclusive_port(s)
             s.bind(("127.0.0.1",args.port))
         checks["port"] = True
     except PermissionError:
         print("port NOT_VERIFIED (bind denied)")
+        if sys.platform=="win32":
+            checks["port"] = False
     except OSError:
         checks["port"] = False
     if args.backend:
@@ -105,6 +110,10 @@ def doctor(args):
 
 
 def main(argv=None):
+    if sys.platform=="win32":
+        for output in (sys.stdout, sys.stderr):
+            if hasattr(output,"reconfigure"):
+                output.reconfigure(encoding="utf-8",errors="backslashreplace")
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="mediascout")
     sub = parser.add_subparsers(dest="cmd",required=True)
@@ -140,7 +149,7 @@ def main(argv=None):
             web_frontend.serve(demo.console(),args.port)
             return 0
         return doctor(args)
-    except (ValueError,OSError) as error:
+    except (ValueError,OSError,subprocess.SubprocessError) as error:
         parser.error(str(error))
 
 

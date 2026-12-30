@@ -16,7 +16,7 @@ pkg = Path("src/dev_platformsearcher")
 
 
 def git(*args):
-    return subprocess.check_output(["git",*args],cwd=root,text=True).strip()
+    return subprocess.check_output(["git",*args],cwd=root,encoding="utf-8").strip()
 
 
 def digest(path):
@@ -28,15 +28,15 @@ def build():
         raise SystemExit("只从 NewWay 构建")
     tmp.mkdir(parents=True,exist_ok=True)
     out.mkdir(exist_ok=True)
-    version = tomllib.loads((root/"pyproject.toml").read_text())["project"]["version"]
+    version = tomllib.loads((root/"pyproject.toml").read_text(encoding="utf-8-sig"))["project"]["version"]
     wheel = out/f"dev_platformsearcher-{version}-py3-none-any.whl"
     with tempfile.TemporaryDirectory(dir=tmp) as folder:
         stage = Path(folder)
         bundle = stage/pkg/"resources"
         bundle.mkdir(parents=True)
         (bundle/"VERSION").write_text(version+"\n")
-        for path in [root/"pyproject.toml",root/"README.md",*(root/rel for rel in sorted(set(git("ls-files",str(pkg)).splitlines()) |
-                {str(pkg/(m+".py")) for m in ("demo","quota","runtime","launcher")}) if rel.endswith(".py"))]:
+        for path in [root/"pyproject.toml",root/"README.md",*(root/rel for rel in sorted(set(git("ls-files",pkg.as_posix()).splitlines()) |
+                {(pkg/(m+".py")).as_posix() for m in ("demo","quota","runtime","launcher")}) if rel.endswith(".py"))]:
             shutil.copyfile(path,stage/path.relative_to(root))
         for rel in git("ls-files","skills/collector").splitlines():
             if not rel.endswith(".md"):
@@ -53,7 +53,7 @@ def build():
         with zipfile.ZipFile(wheel) as z:
             paths = set(z.namelist())
             for p in bundle.rglob("*"):
-                if p.is_file() and str(p.relative_to(stage/"src")) not in paths:
+                if p.is_file() and p.relative_to(stage/"src").as_posix() not in paths:
                     raise ValueError(p.name)
     subprocess.run(["uv","export","--locked","--no-dev","--no-emit-project","--output-file",
                     "dist/requirements.txt"],cwd=root,stdout=subprocess.DEVNULL,check=True)
@@ -68,7 +68,7 @@ def build():
     with zipfile.ZipFile(wheel) as archive:
         resources = {name:hashlib.sha256(archive.read(name)).hexdigest()
                      for name in archive.namelist() if not name.endswith("/") and ("/resources/" in name or name.endswith(".py"))}
-    metadata = json.loads((root/"tools/opencli-extension/manifest.json").read_text())
+    metadata = json.loads((root/"tools/opencli-extension/manifest.json").read_text(encoding="utf-8-sig"))
     manifest = dict(resources=resources,version=version,branch="NewWay",commit=git("rev-parse","HEAD"),
                     dirty=bool(git("status","--porcelain")),system=platform.platform(),
                     uv_lock=digest(root/"uv.lock"),ledger=1,opencli="2.2.0",browser_use="1.0.12",

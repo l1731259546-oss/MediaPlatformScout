@@ -1,6 +1,8 @@
 """Standalone snapshots and an auto-refreshing local view of the B14 journal."""
 import asyncio
 import base64
+import sys
+import time
 from html import escape
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -103,7 +105,15 @@ class Report:
             try:
                 stream.write(html.encode())
                 stream.close()
-                tmp.replace(path)
+                # Windows can briefly deny replacement while the UI reads live.html.
+                for delay in (0.02, 0.05, 0.1, 0.2, 0.4, None):
+                    try:
+                        tmp.replace(path)
+                        break
+                    except PermissionError:
+                        if sys.platform != "win32" or delay is None:
+                            raise
+                        time.sleep(delay)
             finally:
                 tmp.unlink(missing_ok=True)
         return path

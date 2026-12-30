@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 from dataclasses import asdict
 import json
 import multiprocessing as mp
+import os
+import signal
 from pathlib import Path
 import queue
 import selectors
@@ -24,7 +26,7 @@ def feed(path):
     from .collection import Listing
     from .task_state import WorkKey
     from .workflow import WaitingForUser
-    pages = iter(json.loads(path.read_text(encoding="utf-8")))
+    pages = iter(json.loads(path.read_text(encoding="utf-8-sig")))
 
     async def fetch(direction):
         page = next(pages, None)
@@ -545,6 +547,9 @@ async def _run_service(args,pipe,service,cfg,source,factory):
 
 
 def service_loop():
+    if sys.platform == "win32":
+        # Playwright, Node and the isolated driver require overlapped pipe I/O.
+        return asyncio.ProactorEventLoop()
     # Bound the wait for control and event updates even after missed executor wakeups.
     class Selector(selectors.DefaultSelector):
         def select(self, timeout=None):
@@ -553,6 +558,10 @@ def service_loop():
 
 
 def worker(args,pipe,setup):
+    if sys.platform == "win32":
+        # Parent owns console interrupts and relays a normal stop command.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGBREAK, signal.SIG_IGN)
     try:
         with asyncio.Runner(loop_factory=service_loop) as loop:
             loop.run(serve(args,pipe,setup))
@@ -615,14 +624,19 @@ def main(argv=None, *, worker_setup=None, source_factory=None, packaged=False, l
     if packaged:
         from .launcher import preflight
         print(preflight(args.backend if args.browser_url else None),file=sys.stderr)
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     if local_worker is not None:
         return local_worker(args)
+    if sys.platform == "win32":
+        mp.freeze_support()
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     ctx = mp.get_context("spawn")
     client,server = ctx.Pipe()
     proc = ctx.Process(target=worker,args=(args,server,worker_setup))
     inputs = queue.SimpleQueue()
     def read():
-        with open(sys.stdin.fileno(),encoding="utf-8",closefd=False) as stream:
+        with open(os.dup(sys.stdin.fileno()),encoding="utf-8") as stream:
             for line in stream:
                 inputs.put(line)
     proc.start()
@@ -652,9 +666,12 @@ def main(argv=None, *, worker_setup=None, source_factory=None, packaged=False, l
                 display(row,args.json)
     except KeyboardInterrupt:
         if proc.is_alive():
-            client.send((seq+1,"stop"))
+            try:
+                client.send((seq+1,"stop"))
+            except (BrokenPipeError, OSError):
+                pass
     finally:
-        proc.join(5)
+        proc.join(15 if sys.platform=="win32" else 5)
         if proc.is_alive():
             proc.terminate()
             proc.join(2)

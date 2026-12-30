@@ -21,10 +21,11 @@ def main(stack):
     if not 1 <= args.port <= 65535:
         parser.error("端口应为 1–65535")
     target = args.target.expanduser().resolve()
-    python = target/"bin/python"
+    windows = sys.platform == "win32"
+    python = target/("Scripts/python.exe" if windows else "bin/python")
     if not (ROOT/"manifest.json").is_file():
         parser.error("请从完整发行目录运行 dist/install_release.py")
-    manifest = json.loads((ROOT/"manifest.json").read_text())
+    manifest = json.loads((ROOT/"manifest.json").read_text(encoding="utf-8-sig"))
     for name, expected in manifest["sha256"].items():
         path = ROOT/name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
@@ -51,7 +52,7 @@ def main(stack):
         env["MPS_HOME"] = str(Path(temp)/"user")
         env.update(LANGSMITH_TRACING="false",LANGCHAIN_TRACING_V2="false",PYTHON_DOTENV_DISABLED="1")
     def run(*argv, cwd=ROOT):
-        subprocess.run([str(python),"-IB",*argv],cwd=cwd,env=env,check=True)
+        subprocess.run([str(python),"-IB","-X","utf8",*argv],cwd=cwd,env=env,check=True)
 
     run("-m","dev_platformsearcher.launcher","doctor","--port",str(args.port))
     # Check exact payload, including same-version rebuilds and editable installs.
@@ -59,7 +60,7 @@ def main(stack):
 import hashlib, json, sys
 from pathlib import Path
 from dev_platformsearcher import runtime
-data = json.loads(Path("manifest.json").read_text())
+data = json.loads(Path("manifest.json").read_text(encoding="utf-8-sig"))
 if runtime.DEV or not runtime.PACKAGE.is_relative_to(Path(sys.prefix).resolve()):
     sys.exit("请指定独立发行环境，不能使用源码环境")
 for name, digest in data["resources"].items():
@@ -72,7 +73,7 @@ for name, digest in data["resources"].items():
         run(str(ROOT/"web_frontend.py"),"--installed-demo",cwd=temp)
         print("PASS 零模型验装",version)
     else:
-        print("安装完成",version,target/"bin/mediascout")
+        print("安装完成",version,target/("Scripts/mediascout.exe" if windows else "bin/mediascout"))
 
 
 if __name__=="__main__":

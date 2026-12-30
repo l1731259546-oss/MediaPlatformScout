@@ -19,6 +19,7 @@ import threading
 from urllib.parse import urlsplit
 
 from .task_state import TaskState
+from . import runtime
 
 HOST = "127.0.0.1"
 CLI = (sys.executable, "-B", "-u", "-X", "utf8", "-m", "dev_platformsearcher.cli")
@@ -63,7 +64,7 @@ class Console:
                 self.state.update(message="model_limit")
                 raise RuntimeError("model_limit")
         options = {}
-        if self.startup_timeout:
+        if self.startup_timeout or sys.platform=="win32":
             options["env"] = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
             if sys.platform == "win32":
                 options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -230,8 +231,16 @@ class Console:
             except (OSError,ValueError):
                 pass
             try:
-                proc.wait(timeout=5 if self.startup_timeout else None)
+                proc.wait(timeout=5 if self.startup_timeout else (30 if sys.platform=="win32" else None))
             except subprocess.TimeoutExpired:
+                if sys.platform=="win32" and not self.startup_timeout:
+                    try:
+                        import signal
+                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                        proc.wait(timeout=20)
+                        return
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
                 proc.kill()
                 proc.wait()
 
@@ -307,8 +316,20 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class LocalHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self):
+        runtime.exclusive_port(self.socket)
+        super().server_bind()
+
+
 def serve(app,port=8765):
-    with ThreadingHTTPServer((HOST,port),Handler) as server:
+    try:
+        instance = LocalHTTPServer((HOST,port),Handler)
+    except OSError as exc:
+        raise OSError(f"无法绑定 {HOST}:{port}，请检查端口占用或权限，或用 --port 改端口（{exc.errno}）") from None
+    with instance as server:
         server.app = app
         print(f"http://{HOST}:{server.server_port}/",flush=True)
         try:
@@ -320,7 +341,6 @@ def serve(app,port=8765):
 
 
 def main(argv=None, *, packaged=False):
-    from . import runtime
     parser = argparse.ArgumentParser(description="Scout 本机控制台")
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--root",type=Path,default=runtime.tasks() if packaged else Path("tasks"))

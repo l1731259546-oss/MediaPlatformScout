@@ -83,3 +83,55 @@ mediascout cli --help
 ```
 
 unsplash 预设固定为 red-castle 搜索页。web 一次一个任务。doctor 检查组件文件和版本，不能代替真实接管。TLS 始终校验目标证书，MPS_PROXY_CA_FILE 仅用于 HTTPS 上游代理连接。若代理重签目标证书，需单独在目标浏览器信任库安装获批准的 CA，证书错误时停止。
+
+## Windows 本地运行（NewWay 源码，PowerShell）
+
+在交互式 Windows 桌面使用 Python 3.12、uv。建议把仓库放在较短的本地路径。以下命令从仓库根目录开始。首次同步需要网络或已准备好的依赖缓存。
+
+```powershell
+cd codex-output
+uv sync --locked --python 3.12
+uv run mediascout doctor
+uv run mediascout demo
+```
+
+在同一台电脑打开 http://127.0.0.1:8765/ 。Demo 无需 .env、真实浏览器组件或模型凭据。按页面指引试用蓝杯、红杯和复审。Ctrl+C 关闭服务。端口冲突时用 `uv run mediascout demo --port 8767` 并打开对应端口。若停在启动中，请记录终端最后一条 [MediaScout demo] 和 45 秒慢启动堆栈，先遮盖个人目录等信息。120 秒未收到 started 将回收演示进程。
+
+### 环境与浏览器
+
+源码版 mediascout 的 doctor、web、cli 默认读取 codex-output/.env。进程已有变量优先，其次项目 .env，最后用户 config.toml。支持 UTF-8、UTF-8 BOM、每行一个 KEY=VALUE、单行引号、export 和空格后的注释，反斜杠原样保留，不执行 shell 或变量展开。仅载入 MPS_、OPENAI_、LANGSMITH_、LANGCHAIN_ 及 PLAYWRIGHT_BROWSERS_PATH。无需再写 --env-file。Demo 跳过配置。发行版继续使用用户配置及进程环境。
+
+真实任务须另行批准。已有 .env 不要覆盖。新文件参考 .env.example，配置三角色模型、OPENAI_API_KEY、OPENAI_BASE_URL、已批准的正整数 MPS_MODEL_LIMIT 和对应 MPS_BUDGET_ID。保留原账本和用户目录。默认配置在 %USERPROFILE%\.config\mediascout，任务在 %USERPROFILE%\.local\share\mediascout\tasks，登录态在 %USERPROFILE%\.mediaplatformscout\profiles\<配置名>。同一专属 profile 只开一个任务，请勿手工删除锁文件。MPS_HOME 会同时切换配置、数据和 profile。
+
+按需安装后端，混用需两者。OpenCLI 需要 Node.js 20.18.1 或更高版本。Browser Use 使用独立环境，Windows 不使用 Linux 的冻结依赖清单。
+
+```powershell
+uv run playwright install chromium
+npm.cmd ci --prefix .\tools --ignore-scripts --no-audit --no-fund
+uv run mediascout doctor --backend opencli
+
+uv venv --python 3.12 .\tools\browser-use\.venv
+uv pip install --python .\tools\browser-use\.venv\Scripts\python.exe "browser-use==1.0.12"
+uv run mediascout doctor --backend browser-use
+uv run mediascout doctor --backend hybrid
+```
+
+默认使用 Playwright 安装的 Chromium，OpenCLI 由 node.exe 直接启动 npm 包入口。自定义位置可设置 MPS_CHROMIUM_BIN 指向支持解压扩展的 Chromium 可执行文件，MPS_TOOLS_DIR 指向工具根目录，MPS_BROWSER_USE_PYTHON 指向独立解释器。若设置 PLAYWRIGHT_BROWSERS_PATH，请在安装 Chromium 前也在 PowerShell 中设置同值。Windows 桌面检测使用可见窗口站，不需要 DISPLAY。无交互桌面的服务会话不适合 headed 运行。
+
+### 零模型验收
+
+先停掉旧版工作台。第一条在 Windows 使用原生事件循环、异步子进程、文件锁、交互桌面及回环端口。后两条按已装组件选跑，仅打开脚本自建的 127.0.0.1 模拟页，通过临时 profile 确认执行器接管和快照，无需登录。此脚本在源码目录运行。
+
+```powershell
+uv run python -B tests/windows_compat.py
+uv run python -B tests/windows_compat.py --browser opencli
+uv run python -B tests/windows_compat.py --browser browser-use
+```
+
+经批准的真实任务才使用下列入口。将 AUTHORIZED_URL 设为有权限访问的作品列表地址。
+
+```powershell
+uv run mediascout web --backend opencli --browser-url "$env:AUTHORIZED_URL"
+```
+
+切换执行器时先关闭旧工作台，将 --backend 改为 browser-use 或 hybrid。混用可附加 --hybrid-first opencli。工作台依旧只监听本机。使用完整 dist 发行目录时，安装命令为 `py -3.12 dist/install_release.py .\releases\scout`，验装加 --verify，启动用 `.\releases\scout\Scripts\mediascout.exe demo`。发行形态与源码版的工具目录不同，按需指定 MPS_TOOLS_DIR。

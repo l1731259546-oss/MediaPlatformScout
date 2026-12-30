@@ -174,8 +174,14 @@ class BrowserUseExecutor:
         env = dict(PATH=os.environ.get("PATH",""), HOME=self._tmp.name, TMPDIR=self._tmp.name,
                    BH_RUNTIME_DIR=self._tmp.name, BH_AGENT_WORKSPACE=self._tmp.name, PYTHON_DOTENV_DISABLED="1",
                    ANONYMIZED_TELEMETRY="false", BH_TELEMETRY="0", BROWSER_USE_SETUP_LOGGING="false")
+        if sys.platform == "win32":
+            env.update(runtime.child_system_env())
+            env.pop("HOMEDRIVE",None)
+            env.pop("HOMEPATH",None)
+            for name in ("USERPROFILE","APPDATA","LOCALAPPDATA","TEMP","TMP"):
+                env[name] = self._tmp.name
         self._process = await asyncio.create_subprocess_exec(
-            str(self.python), "-I", "-B", str(Path(__file__).resolve()), "--worker",
+            str(self.python), "-I", "-B", "-u", "-X", "utf8", str(Path(__file__).resolve()), "--worker",
             cwd=self._tmp.name, env=env, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2**20)
         ready = await self._exchange(self.session.cdp_endpoint)

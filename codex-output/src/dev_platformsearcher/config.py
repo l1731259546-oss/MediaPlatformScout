@@ -1,6 +1,6 @@
 """Read runtime settings from the process or an isolated test mapping.
 
-The launcher supplies .env via uv. SDKs read credentials from the environment;
+The source launcher loads project .env defaults. SDKs read credentials from the environment;
 no returned object retains the environment or a credential.
 """
 
@@ -121,6 +121,8 @@ def _browser(env: Mapping[str, str]) -> BrowserConfig:
     profile = env.get("MPS_BROWSER_PROFILE", "default").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
         raise _error("MPS_BROWSER_PROFILE", "专属配置名只允许英文字母、数字、下划线和连字符")
+    if profile.upper() in {"CON","PRN","AUX","NUL",*(f"{p}{i}" for p in ("COM","LPT") for i in range(1,10))}:
+        raise _error("MPS_BROWSER_PROFILE","请避开 Windows 保留设备名")
     tabs = _limit(env, "MPS_BROWSER_MAX_TABS", 2)
     if tabs > 2:
         raise _error("MPS_BROWSER_MAX_TABS", "最多允许两个活动标签页")

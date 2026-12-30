@@ -4,6 +4,8 @@ import json
 import os
 from urllib.parse import urlsplit
 import shutil
+import sys
+from . import runtime
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -38,10 +40,12 @@ class AccessRestricted(RuntimeError):
 
 def _profile(path: Path) -> Path:
     path = path.expanduser()
-    if path.is_symlink():
+    if path.is_symlink() or path.is_junction():
         raise ValueError("不可使用链接指向已有浏览器配置")
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
     marker = path / ".mediaplatformscout"
+    if marker.is_symlink():
+        raise ValueError("浏览器配置标记不能为链接")
     if not marker.is_file():
         if any(path.iterdir()):
             raise ValueError("请指定空目录或已有的 Scout 专属配置")
@@ -169,6 +173,18 @@ _PIN_VIEW = r"""(wantButton=false) => {
 }"""
 
 
+def _lock_windows_profile(profile):
+    # Keep the handle alive until Chromium and the Playwright driver have exited.
+    import msvcrt
+    marker = (profile/".mediaplatformscout").open("r+b")
+    try:
+        msvcrt.locking(marker.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        marker.close()
+        raise RuntimeError("专属浏览器配置正在使用或无法锁定，请关闭旧任务或更换 MPS_BROWSER_PROFILE") from exc
+    return marker
+
+
 class BrowserSession:
     """Use as an async context manager. Pass a stable platform ID across adapters.
 
@@ -186,6 +202,8 @@ class BrowserSession:
         self._expose_cdp = expose_cdp
         self._endpoint = None
         self._executable = executable
+        if not executable and os.getenv("MPS_CHROMIUM_BIN"):
+            self._executable = str(runtime.directory("MPS_CHROMIUM_BIN", ""))
         self._probe = probe
         self._lock = asyncio.Lock()
         self._pages = {}
@@ -197,6 +215,7 @@ class BrowserSession:
         self._waiting = None
         self._context = self._driver = None
         self._proxy = None
+        self._profile_lock = None
 
     @property
     def cdp_endpoint(self) -> str | None:
@@ -229,8 +248,10 @@ class BrowserSession:
             profile = _profile(self.config.profile_dir)
             port_file = profile / "DevToolsActivePort"
             previous = port_file.read_bytes() if self._expose_cdp and port_file.is_file() else None
-            self._driver = await async_playwright().start()
             try:
+                if sys.platform=="win32":
+                    self._profile_lock = _lock_windows_profile(profile)
+                self._driver = await async_playwright().start()
                 self._proxy = BrowserProxy.from_env()
                 if self._proxy:
                     # Only authenticated proxy sessions use the approved UA. Verify destination TLS.
@@ -246,6 +267,7 @@ class BrowserSession:
                     "HOME", "PATH", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "LANG",
                     "XDG_RUNTIME_DIR", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "LOCALAPPDATA",
                     "USERPROFILE") if k in os.environ}
+                env.update(runtime.child_system_env())
                 self._context = await self._driver.chromium.launch_persistent_context(
                     str(profile), executable_path=executable, headless=not self.config.headed,
                     env=env, no_viewport=True, **options,
@@ -303,8 +325,13 @@ class BrowserSession:
                 if proxy:
                     await proxy.close()
             finally:
-                if driver:
-                    await driver.stop()
+                try:
+                    if driver:
+                        await driver.stop()
+                finally:
+                    if self._profile_lock is not None:
+                        self._profile_lock.close()
+                        self._profile_lock = None
 
     async def __aexit__(self, *exc):
         async with self._lock:

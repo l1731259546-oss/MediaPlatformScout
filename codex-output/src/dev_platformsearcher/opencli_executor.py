@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from . import runtime
 from .browser_session import BrowserSession, WaitingForUser
 from .task_state import BudgetExhausted, WorkKey
 from .work_store import WorkStore
@@ -65,13 +66,14 @@ class OpenCLIExecutor:
     async def _dispatch(self, args):
         env = {k: os.environ[k] for k in ("HOME", "PATH", "SYSTEMROOT", "USERPROFILE",
                "LOCALAPPDATA", "TMPDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR") if k in os.environ}
+        env.update(runtime.child_system_env())
         # Let the CLI report a handshake or command error before the outer watchdog.
         opening = args[0] == "open"
         env.update(OPENCLI_BROWSER_CONNECT_TIMEOUT="15",
                    OPENCLI_BROWSER_COMMAND_TIMEOUT="45" if opening else "20")
         profile = ["--profile", self.profile] if self.profile else []
         proc = await asyncio.create_subprocess_exec(
-            self.executable, *profile, "browser", *args,
+            *runtime.opencli_command(self.executable), *profile, "browser", *args,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env=env)
         try:
