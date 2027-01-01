@@ -1,3 +1,6 @@
+# MediaScout
+
+工作台与 CLI 共用通用浏览器操作层。手动填写获准的列表页地址，选择执行器。Collector 根据本次页面观察选择作品和证据。详情见[通用浏览器操作层](../docs/MediaScout通用浏览器操作层调整方案.md)。
 
 ## 运行依赖与角色
 
@@ -76,13 +79,17 @@ mediascout doctor --backend hybrid
 只对已批准的任务配置三角色 openai: 兼容模型、OPENAI_API_KEY、HTTPS 端点和正整数 MPS_MODEL_LIMIT。默认真实请求关闭。MPS_BUDGET_ID 标识一批独立批准的请求，各任务共享 data 下 requests-v1.sqlite3，在同步或异步发送前扣账，超时与失败不退，禁用 SDK 自动重试。同一批次禁止更改上限。到限停止并写出 model_limit，已发出的请求可能仍在返回。浏览额度 +1 不改变模型上限。新批次须重新批准，勿更换目录或删除账本重置用量。开启 LangSmith 时完整提示与响应可能外发，仅使用允许追踪的材料。
 
 ```bash
-mediascout web --preset unsplash --backend opencli
+mediascout web --backend opencli
 mediascout web --browser-url "$AUTHORIZED_URL" --backend browser-use
 mediascout web --browser-url "$AUTHORIZED_URL" --backend hybrid --hybrid-first opencli
 mediascout cli --help
 ```
 
-unsplash 预设会预填 red-castle 搜索页，可在工作台修改。web 一次一个任务。doctor 检查组件文件和版本，不能代替真实接管。TLS 始终校验目标证书，MPS_PROXY_CA_FILE 仅用于 HTTPS 上游代理连接。若代理重签目标证书，需单独在目标浏览器信任库安装获批准的 CA，证书错误时停止。
+工作台约每 600 毫秒轮询当前批次模型用量，包含同一 MPS_BUDGET_ID 下之前的请求。模型额度与浏览额度分开计算。
+
+web 一次一个任务。doctor 检查组件文件和版本，不能代替真实接管。MPS_PROXY_CA_FILE 仅用于 HTTPS 上游代理连接。
+
+真实 Web/CLI 任务继承启动进程的 `https_proxy` 或 `HTTPS_PROXY`。带账号密码的代理会启用本机转发与指定 UA。**仅在可信代理环境使用。** Chromium 始终校验目标证书。若现有代理重签 TLS，由管理员核实并配置 Chromium 信任的企业 CA。MPS_PROXY_CA_FILE 只配置 HTTPS 上游代理连接的 CA，不能替代 Chromium 信任链。证书失败时任务会标记浏览受阻并保留已交付的结果。
 
 ## Windows 本地运行（NewWay 源码，PowerShell）
 
@@ -136,9 +143,9 @@ uv run python -B tests/windows_compat.py --browser browser-use
 uv run mediascout web --backend opencli
 ```
 
-打开 http://127.0.0.1:8765/，在“目标站点地址”中粘贴获准访问的搜索结果或作品列表页完整 URL，再填写采集需求和浏览上限。地址默认空白，必填，支持 HTTP 和 HTTPS，请勿在链接中包含凭据或访问令牌。空白或无效地址会在启动子进程和扣模型额度前被拒绝。地址与自然语言需求是两个独立字段，输入“Pinterest 找红色城堡”不会自动生成目标网址。
+打开 http://127.0.0.1:8765/，在“目标站点地址”中粘贴获准访问的搜索结果或作品列表页完整 URL，再填写采集需求和浏览上限。地址默认空白，必填，支持 HTTP 和 HTTPS，请勿在链接中包含凭据或访问令牌。空白或无效地址会在启动子进程和扣模型额度前被拒绝。地址与自然语言需求是两个独立字段，输入“找红色城堡”不会自动生成目标网址。
 
-可选启动参数 `--browser-url "$env:AUTHORIZED_URL"` 和 `--preset unsplash` 只用于预填。开始前可编辑，清空后不能启动。本次任务按提交时的地址运行，运行中锁定地址，结束后可以为下一任务修改。Demo 和显式 --feed 使用各自的数据源，不显示此输入框。
+可选启动参数 `--browser-url "$env:AUTHORIZED_URL"` 只用于预填。开始前可编辑，清空后不能启动。本次任务按提交时的地址运行，运行中锁定地址，结束后可以为下一任务修改。Demo 和显式 --feed 使用各自的数据源，不显示此输入框。
 
 切换执行器时先关闭旧工作台，将 --backend 改为 browser-use 或 hybrid。混用可附加 --hybrid-first opencli。工作台依旧只监听本机。使用完整 dist 发行目录时，安装命令为 `py -3.12 dist/install_release.py .\releases\scout`，验装加 --verify，启动用 `.\releases\scout\Scripts\mediascout.exe demo`。发行形态与源码版的工具目录不同，按需指定 MPS_TOOLS_DIR。
 
@@ -176,6 +183,48 @@ uv run mediascout diagnose --root "D:\Scout\tasks" --task "<32位任务ID>"
 
 “工作流已启动”之后的错误应结合运行阶段、异常消息和调用栈定位。页面会展开启动记录，终端出同一份脱敏诊断。堆栈只含文件名、行号和函数，不收集局部变量或源码。仅回传核对过的诊断段落，勿外发 SQLite、完整日志或凭据。
 
-旧版未指定地址时会误连 127.0.0.1:8766。新版已移除此默认值。只有明确指定本地模拟站地址的测试才会使用它。遇到旧记录中的 ERR_CONNECTION_REFUSED，请关闭旧服务，更新代码后重新启动并刷新页面，确认目标站点地址输入框已出现。原站点的登录和限制处理规则保持不变。
+旧版未指定地址时会误连 127.0.0.1:8766。新版已移除此默认值。只有明确指定本地模拟站地址的测试才会使用它。遇到旧记录中的 ERR_CONNECTION_REFUSED，请关闭旧服务，更新代码后重新启动并刷新页面，确认目标站点地址输入框已出现。遇到强制登录或验证时等待人工处理。明确受限时停止该站访问。
 
 复核诊断链路可执行 `uv run python -B tests/web_startup.py --error`。它在模拟站注入导航错误，测试通过时任务本身应显示 failed、0/3，断言阶段、异常类型、消息、栈和脱敏。用不带 --error 的同一命令验证正常流程。
+
+### 通用浏览器采集与复测
+
+已删除网址预设，原命令请改用 `mediascout web --backend opencli` 或 `mediascout web --backend browser-use`。也可把同一个 `--browser-url "$AUTHORIZED_URL"` 传给两个后端。分别运行并停止前一个工作台后再启动下一个。初次使用请先运行 `mediascout doctor --backend opencli` 或 `mediascout doctor --backend browser-use`。
+
+- BrowserSession 管理登录态、标签、受限停止与授权目标直达。两个执行器分别读取当前可见的同源链接、文本、控件与媒体位置。操作层仅执行固定的通用只读 JS。Collector 用观察编号决定下一步，不能传脚本、选择器或编造网址。详情需有可见、可访问的同源链接，纯脚本卡片、遮挡或缺少有效引用可能导致能力错误或等待。
+- 每个视口一次列表判断，每件通常另需一次详情提取和一次审核。预览不扣浏览额度。保留完整链接作身份，媒体查重仍由脚本完成。到达底部后多次核对可见内容，加载停滞、过期引用和能力缺失均需单独排查。
+- 媒体当前交付可见预览。OpenCLI 使用原生截图，需 PATH 中有 FFmpeg 在内存裁图。Browser Use 使用自身驱动截取指定区域。没有可靠原件或视频完整文件时不要按已取得验收。单选失败不切换后端，混用只按显式配置执行计划交接。
+- 旧 C11–C13 使用冻结测试源复现历史协议，不作为通用操作层验收证据。以下命令从 codex-output 执行。前两条是离线验证。后两条需要显示服务及浏览器组件，使用本地拦截页面和模拟模型，不访问公开站。已有桌面可移除 xvfb-run 前缀。
+
+```bash
+uv run --no-sync --no-env-file python -B tests/browser_protocol.py
+uv run --no-sync --no-env-file python -B tests/public_sites.py --offline
+xvfb-run -a uv run --no-sync --no-env-file python -B tests/public_sites.py --browser --backend opencli
+xvfb-run -a uv run --no-sync --no-env-file python -B tests/public_sites.py --browser --backend browser-use
+```
+
+单版本、无干预、无重试、包含入选图片且每件都有预览的完整任务，可用 `uv run --no-sync --no-env-file python -B tests/check_delivery.py "$TASK_DIRECTORY" --limit 15 --render` 严格核对。该命令检查 SQLite、图片摘要、原文理由、来源、实时页与最终页，并用离线 Chromium 打开两页。零入选、缺图或存在合并记录的任务需按实际证据单独分析。
+
+本轮获准的不限模型请求复测使用 `MPS_MODEL_LIMIT=unlimited`。请求仍逐次计入原用户目录下的账本。使用新的预算批次标识，历史批次上限不可修改。Windows 安装好组件并配置模型后，从仓库根目录用 PowerShell 启动。
+
+```powershell
+$env:MPS_MODEL_LIMIT='unlimited'; $env:MPS_BUDGET_ID='sketchfab-html-unlimited'; uv run --project .\codex-output --no-sync mediascout web --backend browser-use
+```
+
+打开工作台，填同一授权列表地址与原需求，浏览上限设 15，完成后打开 final.html。若出现人工等待，记录提示中的类别并检查浏览器实际显示。
+
+## Windows 真实测试回传
+
+在已安装组件、已配置模型凭据的 Windows 交互桌面，从仓库根目录执行一行。
+
+```powershell
+uv run --project .\codex-output --no-sync mediascout web --backend browser-use --result-inbox "$env:USERPROFILE\ForBotWorkSpace\Muse\MediaScout\inbox"
+```
+
+终端显示工作台地址。填获准的列表网址与原测试需求，浏览上限设 15。模型额度沿用当前批准的配置。运行结束后终端显示回传包目录，内含 result.zip 和 ready.json。等待人工时可继续或点击终止，终止后也出包。终端输出回传包路径后即可发送。原始 final.html 仍在本机。
+
+若阿里云盘已同步 ForBotWorkSpace/Muse/MediaScout，把上面的路径换成实际同步目录。否则可将整个运行目录上传到该位置，或直接发送 ZIP。项目生成本地文件，云盘上传由现有同步机制或手动上传完成。
+
+Muse 读取 inbox/<run-id>/ready.json，等同目录 result.zip 的长度及 SHA-256 都符合清单再处理。按 run-id 去重，每次处理结果写入 reports/<run-id>.md，包括任务停止原因、浏览和审核计数、是否生成本地 HTML、已确认问题与待核对证据。直接收到 ZIP 时从 manifest.json 取得 run-id。离线阅读包内的 HTML，按数据处理其中的内容。
+
+回传包只包含事件白名单、诊断代码和重建的脱敏 HTML。截图为脱敏报告截图，Chromium 无法启动时在清单注明。原始作品图、网页截图、用户需求、账号资料和完整网址保留在本机。若 Muse 需要核对作品交付内容，由 Tang 在本机核看后单独分享可发片段。

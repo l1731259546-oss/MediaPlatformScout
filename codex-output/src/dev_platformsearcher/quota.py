@@ -15,11 +15,14 @@ demo_handler = None
 class Budget:
     def __init__(self):
         value = os.environ.get("MPS_MODEL_LIMIT","")
-        if not value.isascii() or not value.isdecimal() or len(value)>19:
-            raise ValueError("真实任务需要设置正整数 MPS_MODEL_LIMIT")
-        self.limit = int(value)
-        if not 0 < self.limit <= 2**63-1:
-            raise ValueError("真实任务需要设置正整数 MPS_MODEL_LIMIT")
+        if value == "unlimited":
+            self.limit = None
+        else:
+            if not value.isascii() or not value.isdecimal() or len(value)>19:
+                raise ValueError("MPS_MODEL_LIMIT 需要正整数或 unlimited")
+            self.limit = int(value)
+            if not 0 < self.limit <= 2**63-1:
+                raise ValueError("MPS_MODEL_LIMIT 需要正整数或 unlimited")
         self.name = os.environ.get("MPS_BUDGET_ID", "default").strip()
         if not self.name:
             raise ValueError("预算批次不能为空")
@@ -43,7 +46,7 @@ class Budget:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             n = self.count(db) + 1
-            if n > self.limit:
+            if self.limit is not None and n > self.limit:
                 denied.set()
                 exhausted.set()
                 raise RuntimeError("model_limit")

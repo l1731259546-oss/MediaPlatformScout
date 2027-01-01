@@ -21,6 +21,7 @@ def components(backend):
               "chromium":chromium.is_file() and os.access(chromium,os.X_OK)}
     if backend != "browser-use":
         extension = runtime.extension()
+        checks["ffmpeg-crop"] = shutil.which("ffmpeg") is not None
         binary = runtime.opencli()
         package = runtime.node_package(binary)/"package.json"
         if sys.platform=="win32" and binary.suffix.lower()!=".exe":
@@ -52,9 +53,9 @@ def preflight(backend):
             raise ValueError("浏览器组件未就绪 " + ", ".join(missing))
     budget = Budget()
     used = budget.used()
-    if used >= budget.limit:
+    if budget.limit is not None and used >= budget.limit:
         raise ValueError("model_limit 模型请求额度已用完")
-    return f"模型请求已用 {used}/{budget.limit} · LangSmith "+("开启" if cfg.langsmith.tracing else "关闭")
+    return f"模型请求已用 {used}/{budget.limit if budget.limit is not None else '不限'} · LangSmith "+("开启" if cfg.langsmith.tracing else "关闭")
 
 
 def doctor(args):

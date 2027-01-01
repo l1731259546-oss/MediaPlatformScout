@@ -8,7 +8,7 @@
 |P1 用户交互|Muse 在同机浏览器按交互单逐步点击|真实 DOM、按钮可用性、拒绝理由、图像、终止取消、交付可打开，各自留图|
 |P2 浏览器变更|Muse 在 codex-output 下运行 .venv/bin/python -B tests/c13.py --browser，独立核对 OpenCLI 接管|T01/T02/T03/T10 模拟站，区分自动恢复和人手操作。代理另查 tests/browser_proxy.py 的离线项|
 |P3 语义和压力|Muse 先复核已存 C11–C13 批次，缺失再申请|C12 v3 等质 0/6、启动 0/12 达标，速度优势未证实。禁止凭短夹具推断生产性能或追加 live|
-|P5 当前公开站试点|[Muse M5](../MUSE.md#m5) 与 [逐项判据](public-sites.md)|匿名搜索、单件详情、主图回读、先选站再接 Web，剩余 8 次|
+|P5 当前公开站试点|[Muse M5](../MUSE.md#m5) 与 [逐项判据](public-sites.md)|通用协议、本地模拟站、双后端独立运行，每端浏览上限 15，模型总预算 100 含既有消耗|
 |P4 Pinterest 已归档，停止执行|[Muse 操作单](../MUSE.md#m4)＋[逐项判据](pinterest.md)，Tang 单次授权后独立执行|真实 Web + OpenCLI，记录登录阻塞、真实作品、干预与交付，不能用首页 200 或模拟站代验|
 
 ## 用户路径

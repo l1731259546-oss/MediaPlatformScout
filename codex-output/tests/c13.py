@@ -158,7 +158,7 @@ def setup(folder,case,part,mode):
     if case=="T04" and part=="pixels":
         original = c11.FakePage.evaluate
         async def pixels(page,script):
-            if script!=c11.cli._MEDIA:
+            if script!=c11.fixture_source._MEDIA:
                 return await original(page,script)
             key = Path(page.url).stem
             return dict(media=[["image","image/png",base64.b64encode(fixture_png(key)).decode()]],
@@ -330,6 +330,8 @@ def execute(folder,case,part,mode):
                     directory = Path(d["directory"])
                 if k=="review":
                     reviewed[d["review_version"]] += 1
+                    if case=="T06" and reviewed[1]==1:
+                        first_review_ns = row["time_ns"]
                 if d.get("action")=="WAITING_FOR_USER":
                     waiting.add(d["version"])
                 if k=="error" or k=="invalid" and case!="T10":
@@ -350,7 +352,13 @@ def execute(folder,case,part,mode):
                     stage = Path(d["path"]).read_text()
                     assert not (directory/"final.html").exists()
                     assert "W001" in stage and "W002" not in stage
-                    assert "W001" in (directory/"live.html").read_text()
+                    # Snapshot export can finish ahead of the independent live publisher.
+                    # Bound the check from the actual review, not from the export reply.
+                    from dev_platformsearcher.html_report import PUBLISH_MS
+                    while "W001" not in (directory/"live.html").read_text():
+                        if time.time_ns() >= first_review_ns + PUBLISH_MS*1_000_000:
+                            raise AssertionError("live publication timeout")
+                        time.sleep(.01)
                     send("resume")
                 if case in ("T07","T08"):
                     count = 80 if case=="T07" else 1

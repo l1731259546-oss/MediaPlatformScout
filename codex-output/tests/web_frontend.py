@@ -137,6 +137,7 @@ def run():
             assert default_port==8765
     else:
         app = web.Console(root,["--feed",str(feed)],[sys.executable,"-B",str(Path(__file__).resolve()),"--child"])
+    app.result_inbox = root/"inbox"
     try:
         server = web.ThreadingHTTPServer((web.HOST,0),web.Handler)
         transport = "tcp-loopback"
@@ -207,6 +208,17 @@ def run():
                     assert not json.loads(request("/api/state"))["busy"]
                     popen.assert_not_called()
                     meter.assert_not_called()
+                from dev_platformsearcher.quota import Budget
+                with patch.dict(os.environ,MPS_HOME=str(root/"meter"),MPS_BUDGET_ID=str(uuid4()),MPS_MODEL_LIMIT="30"):
+                    browser.meter = Budget()
+                    assert 'id="usage"' in form
+                    writer = Budget()
+                    for i in range(4):
+                        if i:
+                            writer.reserve("collector")
+                        assert json.loads(request("/api/state"))["model_usage"]==dict(used=i,limit=30)
+                    assert writer.used()==3
+                    browser.meter=None
                 with patch("subprocess.Popen",side_effect=OSError("dry-run")) as popen:
                     browser.metered=False
                     changed="https://scout.invalid/作品?q=1&n=2"
@@ -254,8 +266,23 @@ def run():
         send("resume")
         s=wait(lambda s:s["waiting"]=="再次确认" and len(s["reviews"])==2)
         assert s["reviews"][0]["decision"]=="通过" and s["used"]==2
-        send("stop")
-        done=wait(lambda s:not s["busy"])
+        with patch("dev_platformsearcher.result_bundle.report_screenshot",return_value=None):
+            send("stop")
+            done=wait(lambda s:not s["busy"])
+        import hashlib
+        import zipfile
+        ready, = app.result_inbox.glob("*/ready.json")
+        marker = json.loads(ready.read_text("utf-8"))
+        archive = ready.with_name("result.zip")
+        assert marker["size"]==archive.stat().st_size
+        assert marker["sha256"]==hashlib.sha256(archive.read_bytes()).hexdigest()
+        with zipfile.ZipFile(archive) as package:
+            manifest = json.loads(package.read("manifest.json"))
+            assert manifest["task_id"]==task and manifest["local_final_html"]
+            assert manifest["counts"]["used"]==2 and manifest["reason"]=="terminated"
+            assert "红色茶杯" not in package.read("html/final.html").decode()
+            assert b"example.invalid" not in package.read("logs/events.jsonl")
+            assert all("sqlite" not in name for name in package.namelist())
         assert done["message"]=="terminated" and "final.html" in done["reports"]
         final=request(base+"final.html").decode()
         assert "红色茶杯" in final and "蓝色茶杯" not in final

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import base64
 import json
 import os
 from contextlib import nullcontext
@@ -29,6 +31,28 @@ def _command(h, request):
         if result.get("errorText") or not h.wait_for_load(timeout=12):
             raise BrowserUseError("navigation_failed")
         data = h.page_info()["url"]
+    elif request["action"] in ("inspect","scroll","click","crop"):
+        view = h.js(OBSERVE)
+        if not isinstance(view,dict) or view.get("url")!=request["expected"]:
+            raise BrowserUseError("invalid_backend_observation")
+        data = view
+        if request["action"]!="inspect":
+            if any(view.get(k)!=request[k] for k in ("y","viewport","modal")):
+                raise BrowserUseError("stale_view")
+            w,height=view["viewport"]
+            if request["action"]=="scroll":
+                h.scroll(w//2,height//2,dy=max(1,int(height*.7)))
+            else:
+                node=request["node"]
+                if node not in view["nodes"]:
+                    raise BrowserUseError("stale_reference")
+                x,y,width,height=node["box"]
+                if request["action"]=="click":
+                    h.click_at_xy(x+width//2,y+height//2)
+                else:
+                    clip=dict(x=x,y=y+view["y"],width=width,height=height,scale=1)
+                    png=h.cdp("Page.captureScreenshot",format="png",clip=clip,captureBeyondViewport=False)
+                    data=dict(url=view["url"],png=png["data"])
     elif request["action"] == "snapshot":
         data = {"url": h.page_info()["url"], "snapshot": h.js("document.body.innerText")}
     else:
@@ -66,6 +90,10 @@ async def _worker():
 
 
 if __name__ == "__main__":
+    # The isolated driver runs with -I and has no application import path.
+    # Load the fixed observation from this package, never from an IPC payload.
+    from runpy import run_path
+    OBSERVE = run_path(str(Path(__file__).with_name("browser_operations.py")))["OBSERVE"]
     if sys.argv[1:] != ["--worker"]:
         raise SystemExit(2)
     try:
@@ -77,6 +105,7 @@ if __name__ == "__main__":
 
 
 from . import runtime
+from .browser_operations import OBSERVE, CapabilityError, button, observation
 from .browser_session import BrowserSession, WaitingForUser
 from .task_state import BudgetExhausted, WorkKey
 from .work_store import WorkStore
@@ -114,7 +143,8 @@ class BrowserUseExecutor:
     """Use inside B18's async context. Start before creating the detail tab."""
 
     def __init__(self, session: BrowserSession, store: WorkStore, *, platform: str,
-                 landing: str, python: Path | None = None, trace=None):
+                 landing: str, python: Path | None = None, trace=None, session_navigation=False):
+        self.session_navigation = session_navigation
         self.session, self.store, self.trace = session, store, trace
         self.platform = platform.strip().casefold()
         if not self.platform:
@@ -183,19 +213,19 @@ class BrowserUseExecutor:
         self._process = await asyncio.create_subprocess_exec(
             str(self.python), "-I", "-B", "-u", "-X", "utf8", str(Path(__file__).resolve()), "--worker",
             cwd=self._tmp.name, env=env, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2**20)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=32*2**20)
         ready = await self._exchange(self.session.cdp_endpoint)
         if ready != {"ready": True, "version":"1.0.12"} or page.context.pages != [page]:
             raise BrowserUseError("bootstrap_target_mismatch")
 
-    async def _step(self, tab, action, expected, url=None):
+    async def _step(self, tab, action, expected, url=None, **fields):
         async def run(page):
             if page.url != expected:
                 raise BrowserUseError("unexpected_page")
             target = await _target(page)
             if not self._process:
                 await self._start(page)
-            row = await self._exchange(json.dumps(dict(action=action, target=target, expected=expected, url=url)))
+            row = await self._exchange(json.dumps(dict(action=action, target=target, expected=expected, url=url, **fields)))
             if page.is_closed() or await _target(page) != target:
                 raise BrowserUseError("target_changed")
             return page.url, row["data"]
@@ -221,23 +251,56 @@ class BrowserUseExecutor:
             self.operations.append(Operation(action, tab, (time.monotonic()-start)*1000,
                                              error, "unknown" if error else "not_applicable"))
 
+    async def observe(self, tab, url):
+        data = await self._step(tab,"inspect",url)
+        return data if isinstance(data,WaitingForUser) else observation(data,url)
+
+    async def operate(self, tab, view, action, ref=None):
+        if action not in ("scroll","click","crop"):
+            raise CapabilityError("unsupported_browser_use_action")
+        node = None if action=="scroll" else view["nodes"][ref]
+        if action=="click":
+            button(node,view["modal"])
+        if action=="crop" and node["type"]!="media":
+            raise CapabilityError("invalid_media_reference")
+        result = await self._step(tab,action,view["url"],node=node,
+                                  y=view["y"],viewport=view["viewport"],modal=view["modal"])
+        if isinstance(result,WaitingForUser) or action!="crop":
+            return result
+        return base64.b64decode(result["png"],validate=True)
+
     async def _read(self, tab, url, key=None):
         if self._stopped or not self.session.cdp_endpoint:
             raise BrowserUseError("session_unavailable")
         if _origin(url) != self.origin:
             raise ValueError("目标不在授权站点")
-        seed = self.landing.partition("#")[0]+"#scout-"+uuid4().hex
-        status = await self.session.navigate(self.platform, tab, seed)
-        if isinstance(status, WaitingForUser):
-            return status
-        if status != 200:
-            raise BrowserUseError("landing_failed")
-        opened = await self._step(tab, "open", seed, url)
-        if isinstance(opened, WaitingForUser):
-            return opened
+        if self.session_navigation:
+            # Public sites may redirect or reject the homepage even when the requested
+            # URL is valid. B18 owns navigation, Browser Use reads the same CDP target.
+            status = await self.session.navigate(self.platform, tab, url)
+            if isinstance(status, WaitingForUser):
+                return status
+            if status not in (200, 202):
+                raise BrowserUseError(f"navigation_http_{status}")
+            async def verify(page):
+                if page.url != url:
+                    raise BrowserUseError("navigation_unconfirmed")
+            notice = await self.session.perform(self.platform, tab, verify)
+            if isinstance(notice, WaitingForUser):
+                return notice
+        else:
+            seed = self.landing.partition("#")[0]+"#scout-"+uuid4().hex
+            status = await self.session.navigate(self.platform, tab, seed)
+            if isinstance(status, WaitingForUser):
+                return status
+            if status != 200:
+                raise BrowserUseError("landing_failed")
+            opened = await self._step(tab, "open", seed, url)
+            if isinstance(opened, WaitingForUser):
+                return opened
         if key:
             self.store.task.enter_detail(key)
-        return await self._step(tab, "snapshot", url)
+        return await self.observe(tab,url) if self.session_navigation else await self._step(tab, "snapshot", url)
 
     async def feed(self, url):
         async with self._lock:
@@ -257,6 +320,11 @@ class BrowserUseExecutor:
             view = await self._read("detail", url, key)
             if isinstance(view, WaitingForUser):
                 return view
-            if not view.get("snapshot"):
+            if not self.session_navigation and not view.get("snapshot"):
                 raise BrowserUseError("empty_snapshot")
-            return self.store.save(key, url, **package(view))
+            data = package(view)
+            if inspect.isawaitable(data):
+                data = await data
+            if isinstance(data, WaitingForUser):
+                return data
+            return self.store.save(key, url, **data)

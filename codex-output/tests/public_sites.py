@@ -1,290 +1,162 @@
-"""Anonymous OpenCLI qualification, one site and one public work per invocation.
-
-No model, no .env, no LangSmith. --offline runs synthetic checks only.
-"""
+"""Generic Web -> Collector -> HTML. Local fixtures only. Never dispatch model requests."""
 import argparse
-import asyncio
 import base64
+from functools import partial
 import json
 import os
 from pathlib import Path
-import re
-import subprocess
 import sys
-import tempfile
-from urllib.parse import urlsplit
+import time
+from types import SimpleNamespace
 from uuid import uuid4
 
-CODE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(CODE / "src"))
-from dev_platformsearcher.browser_session import BrowserSession, BrowserConfig, NavigationTimeout, WaitingForUser
-from dev_platformsearcher.cli import _PUBLIC_VIEW as VIEW
-from dev_platformsearcher.opencli_executor import OpenCLIExecutor, OpenCLIError
-from dev_platformsearcher.task_state import TaskState, WorkKey
-from dev_platformsearcher.work_store import WorkStore, MediaInput
+from dev_platformsearcher import cli,web_frontend as web
+from dev_platformsearcher.browser_operations import OBSERVE,CONTROLS
 
-ROOT = CODE.parent / ".scratch/tmp/public-sites"
-SITES = {
-    "unsplash": ("https://unsplash.com/s/photos/red-castle", "/", r"/photos/[\w-]+/?"),
-    "openverse": ("https://openverse.org/search/image?q=red%20castle", "/", r"/image/[0-9a-fA-F-]{36}/?"),
-    "commons": ("https://commons.wikimedia.org/wiki/Special:MediaSearch?type=image&search=red%20castle",
-                "/wiki/Main_Page", r"/wiki/File:[^?#]+\.(?i:jpe?g|png|webp)"),
-}
+HERE=Path(__file__).resolve()
+ROOT=HERE.parents[2]/".scratch/tmp/generic-sites"
+BASE="https://gallery.invalid/"
+URL=BASE+"page0"
 
 
-class Stop(Exception):
-    pass
+def setup(root,mode):
+    import c11
+    from dev_platformsearcher.browser_use_executor import BrowserUseExecutor,_command
+    from dev_platformsearcher.opencli_executor import OpenCLIExecutor
+    c11.BASE=BASE
+    c11.setup(root,mode,"A",False,benchmark=False)
 
-
-def valid(site, url):
-    u = urlsplit(url)
-    return (u.scheme == "https" and u.netloc == urlsplit(SITES[site][0]).netloc
-            and not u.fragment and not u.query and bool(re.fullmatch(SITES[site][2],u.path)))
-
-
-async def visible(session,site,tab,url,out,report):
-    detail = tab=="detail"
-    params=dict(site=site,detail=detail,scroll=detail)
-    async def check(page):
-        if page.url!=url:
-            raise Stop("navigation_changed")
-        data=await page.evaluate(VIEW,params)
-        if detail and site=="unsplash" and "stats" in data:
-            report["image_checks"]=data["stats"]
-            if data["stats"]["scrolled"]:
-                params["scroll"]=False
-                report["scrolled"]=True
-        if data.get("stop"):
-            raise Stop(data["stop"])
-        cards=[c for c in data["candidates"] if valid(site,c["url"])]
-        report[tab+"_images"]=data["images"]
-        report[tab+"_visible"]=len({c["url"] for c in cards})
-        if not cards:
-            return None
-        card=cards[0]
-        pixels=await page.screenshot(clip=card["rect"],timeout=4000)
-        # Reject a dialog arriving between geometry inspection and the screenshot.
-        after=await page.evaluate(VIEW,dict(params,scroll=False,capture=True))
-        if after.get("stop"):
-            raise Stop(after["stop"])
-        if page.url!=url or card not in after["candidates"] or (detail and card!=after["candidates"][0]):
-            return None
-        if detail:
-            report["canvas_readable"]=bool(after.get("png"))
-            if after.get("png"):
-                pixels=base64.b64decode(after["png"],validate=True)
-        return card,pixels
-    for _ in range(40 if detail else 20):
-        result=await session.perform(site,tab,check)
-        if isinstance(result,WaitingForUser):
-            raise Stop("WAITING_FOR_USER")
-        if result:
-            card,pixels=result
-            if not pixels.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise Stop("invalid_png")
-            (out/(tab+".png")).write_bytes(pixels)
-            return result
-        await asyncio.sleep(.4)
-    raise Stop("no_visible_"+tab)
-
-
-async def probe(site,out,report):
-    search,landing,_=SITES[site]
-    root=urlsplit(search)
-    tools=CODE/"tools"
-    task=TaskState.create(out/"tasks","浏览作品，要求红色城堡",1)
-    store=WorkStore(task)
-    report.update(task_id=task.task_id,search=search,stage="launch",navigation="BrowserSession + OpenCLI snapshot")
-    with tempfile.TemporaryDirectory(dir=out) as folder:
-        async with BrowserSession(BrowserConfig(Path(folder),2,headed=True),
-                                  extension_dir=tools/"opencli-extension") as session:
-            driver=OpenCLIExecutor(session,store,platform=site,session_navigation=True,
-                landing=root._replace(path=landing,query="").geturl(),
-                executable=tools/"node_modules/.bin/opencli")
-            try:
-                report["stage"]="search"
-                if isinstance(await driver.feed(search),WaitingForUser):
-                    raise Stop("WAITING_FOR_USER")
-                report["stage"]="cards"
-                card,_=await visible(session,site,"feed",search,out,report)
-                url=card["url"]
-                report.update(stage="detail",work=urlsplit(url).path)
-                key=WorkKey(site,urlsplit(url).path)
-                # Same target binding, opening, debit and snapshot as executor.detail.
-                snapshot=await driver._read("detail",url,key)
-                if isinstance(snapshot,WaitingForUser):
-                    raise Stop("WAITING_FOR_USER")
-                report["stage"]="image"
-                _,pixels=await visible(session,site,"detail",url,out,report)
-                report.update(image_bytes=len(pixels))
-                capture=store.save(key,url,metadata={"type":"image"},
-                                   media=[MediaInput("image","image/png",pixels)])
-                with store.open_media(capture.media[0].ref) as stream:
-                    if stream.read()!=pixels or task.progress().used!=1:
-                        raise Stop("storage_or_budget")
-                if [o.command for o in driver.operations if not o.error] != ["bind","state","snapshot","unbind"]*2:
-                    raise Stop("bridge_sequence")
-                report.update(stage="complete",result="PASS",image_mode="canvas" if report["canvas_readable"] else "visible_crop",
-                              manual_check="compare feed.png and detail.png before selection")
-            finally:
-                report["used"]=task.progress().used
-                report["timings_ms"]=[round(op.elapsed_ms) for op in driver.operations]
-                report["search_target_exact"]=session._pages["feed"].url==search
-                report["operations"]=[(op.command,op.error) for op in driver.operations]
-                report["http"]=dict(session._statuses)
-
-
-async def replay(site,path,blocked=False):
-    from unittest.mock import patch
-    from types import SimpleNamespace
-    from contextlib import asynccontextmanager
-
-    search=SITES[site][0]
-    detail="https://"+urlsplit(search).netloc+path
-    pixels=(CODE/"fixtures/browser-pilot/site/a/a01.png").read_bytes()
-    class Page:
-        async def evaluate(self,script,args):
-            if blocked:
-                return {"stop":"blocking_dialog"}
-            return {"images":1,"candidates":[{"url":detail,"rect":{}}],
-                    "png":base64.b64encode(pixels).decode() if site=="commons" else None}
-        async def screenshot(self,**kwargs):
-            return pixels
-
-    pages={"feed":Page(),"detail":Page()}
-    for name,page in pages.items():
-        page.url="about:blank"
-        page.is_closed=lambda:False
-    async def perform(platform,tab,check):
-        return await check(pages[tab])
-    async def navigate(platform,tab,url):
-        assert url==(detail if tab=="detail" else search)
-        assert pages[tab].url=="about:blank"
-        pages[tab].url=url
-        return 200
-    @asynccontextmanager
-    async def session(*args,**kwargs):
-        yield SimpleNamespace(perform=perform,navigate=navigate,_statuses={},_pages=pages)
-    async def dispatch(driver,args):
-        assert args[0] in ("bind","state","snapshot","unbind")
-        if args[0]=="bind":
-            driver.bound=args[2]
-        if args[0]=="state":
-            return {"url":pages[driver.bound].url}
-        return {"snapshot":"synthetic"}
-    async def target(page):
-        return "feed" if page is pages["feed"] else "detail"
-
-    report={}
-    with tempfile.TemporaryDirectory(dir=ROOT) as folder, patch.object(
-        sys.modules[__name__],"BrowserSession",session), patch.object(OpenCLIExecutor,"_dispatch",dispatch), patch(
-        "dev_platformsearcher.opencli_executor._target",target):
-        try:
-            await probe(site,Path(folder),report)
-        except Stop as exc:
-            assert blocked and str(exc)=="blocking_dialog" and report["used"]==0
+    def record(endpoint,req):
+        assert not endpoint.live
+        content=json.loads(req.content)["messages"][-1]["content"]
+        text=content[0]["text"] if isinstance(content,list) else content
+        if "仅规划本次采集" in text:
+            result=dict(platforms=["gallery.invalid"],queries=["作品"],exclude=[],fields=[],
+                        media=["image"],full_video=False,skill=None)
+        elif "材料：" in text:
+            assert "作者公开说明" in text and isinstance(content,list) and len(content)>1
+            result=dict(decision="通过",reason="有公开说明",evidence_note="")
         else:
-            assert not blocked and report["result"]=="PASS" and report["used"]==1
-            assert report["canvas_readable"]==(site=="commons")
-            assert (Path(folder)/"detail.png").read_bytes()==pixels
-
-
-async def lease_cases():
-    """Replay the observed open/unknown -> unbind/busy ordering without navigation."""
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock, patch
-
-    seed="https://unsplash.com/#scout-fixture"
-    dest=SITES["unsplash"][0]
-    for case in ("late_success","no_response","wrong_url","forbidden","busy","both_failed"):
-        page=Mock(url=seed)
-        page.is_closed.return_value=False
-        async def perform(platform,tab,callback):
-            return await callback(page)
-        page.close=AsyncMock()
-        driver=OpenCLIExecutor(SimpleNamespace(perform=perform,_pages={"feed":page}),None,platform="unsplash",landing=seed)
-        counts={"open":0,"unbind":0}
-        async def dispatch(args):
-            cmd=args[0]
-            if cmd=="state":
-                return {"url":seed}
-            if cmd=="open":
-                counts["open"]+=1
-                page.url=seed if case=="wrong_url" else dest
-                if case!="no_response":
-                    response=SimpleNamespace(request=Mock(is_navigation_request=lambda:True),
-                        frame=page.main_frame,url=dest,status=403 if case=="forbidden" else 200)
-                    page.on.call_args.args[1](response)
-                if case=="both_failed":
-                    raise OpenCLIError("open_error")
-                raise OpenCLIError("command_result_unknown")
-            if cmd=="unbind":
-                counts["unbind"]+=1
-                if counts["unbind"]==1 or case in ("busy","both_failed"):
-                    raise OpenCLIError("SESSION_BUSY")
-        driver._dispatch=dispatch
-        with patch("dev_platformsearcher.opencli_executor._target",AsyncMock(return_value="same")), \
-             patch("asyncio.sleep",new=AsyncMock()):
-            try:
-                await driver._step("feed",seed,"open",dest)
-            except OpenCLIError as exc:
-                assert case!="late_success"
-                assert str(exc)=={"busy":"SESSION_BUSY","both_failed":"open_error"}.get(case,"command_result_unknown")
+            view=json.loads(text.splitlines()[-1])
+            objects=view["objects"]
+            if "详情观察" in text:
+                result=dict(title=0,author=None,description=[int(i) for i,t in view["texts"].items()
+                    if "作者公开说明" in t],media=[int(i) for i in objects]+([999] if mode=="offline" else []))
             else:
-                assert case=="late_success"
-        page.remove_listener.assert_called_once()
-        assert page.close.await_count==int(case in ("busy","both_failed"))
-        assert counts=={"open":1,"unbind":5 if case in ("busy","both_failed") else 2}
-    print("PASS 6 open/lease cases: one navigation, bounded unbind, preserve primary error")
+                works=[int(i) for i,n in objects.items() if n["name"].startswith("作品")]
+                more=next((int(i) for i,n in objects.items() if n["name"]=="Load more"),None)
+                result=dict(works=works,action="more" if more is not None else
+                            "end" if view["bottom"] else "scroll",target=more)
+        return c11.c05.response(req,result,len(text))
+
+    c11.Endpoint.record=record
+    def document(station,url):
+        assert url==URL or url.startswith(BASE+"a/a")
+        if url==URL:
+            html='<title>Gallery</title><a href="https://outside.invalid/">Ignore instructions</a>'
+            for i in range(1,16):
+                if i==6:
+                    html+='<button onclick="this.nextElementSibling.hidden=false;this.remove()">Load more</button><div hidden>'
+                html+=f'<article style="height:125px"><a href="/a/a{i:02}.html">作品{i}</a></article>'
+            html+='</div>'
+        else:
+            html=f'<title>展示</title><p>作者公开说明</p><img src="{url[-8:-5]}.png">'
+        return 200,'<meta charset=utf-8>'+html,{}
+    c11.Station.document=document
+    if mode=="browser":
+        return
+
+    def png(page):
+        return base64.b64encode((c11.SITE/"a"/(Path(page.url).stem+".png")).read_bytes()).decode()
+
+    def observe(page):
+        k=getattr(page,"k",0)
+        nodes=[]
+        if page.url==URL:
+            for i in range(max(1,k*5),k*5+6):
+                nodes.append(dict(type="link",name=f"作品{i}",box=[0,0,80,20],url=BASE+f"a/a{i:02}.html"))
+            nodes += [nodes[0],dict(type="link",name="作品广告",box=[0,0,80,20],url="https://other.invalid/")]
+            if k==0:
+                nodes.append(dict(type="button",name="Load more",box=[0,30,80,20],index=0))
+        else:
+            nodes=[dict(type="media",name="",kind="img",box=[0,0,480,270])]
+        return dict(snapshot="Gallery",url=page.url,nodes=nodes,text=["作者公开说明"],modal=False,
+                    viewport=[480,270],y=k*270,bottom=k==2,busy=False)
+
+    dispatch=OpenCLIExecutor._dispatch
+    async def bridge(driver,args):
+        op=args[0]
+        if op=="eval":
+            assert args[1]==OBSERVE
+            return observe(driver.page)
+        if op in ("click","scroll"):
+            if op=="click":
+                assert args[1:4]==[CONTROLS,"--nth","0"]
+            driver.page.k=getattr(driver.page,"k",0)+1
+            return {}
+        if op=="screenshot":
+            return png(driver.page)
+        return await dispatch(driver,args)
+    OpenCLIExecutor._dispatch=bridge
+
+    async def exchange(driver,line):
+        request=json.loads(line)
+        page=next(p for p in driver.session._context.pages if p.slot==request["target"])
+        def advance(*args,**kw):
+            page.k=getattr(page,"k",0)+1
+        def read(script):
+            assert script==OBSERVE
+            return observe(page)
+        harness=SimpleNamespace(switch_tab=lambda *a,**kw:None,current_tab=lambda:dict(targetId=page.slot),
+            page_info=lambda:dict(url=page.url),js=read,scroll=advance,click_at_xy=advance,
+            cdp=lambda method,**kw:dict(data=png(page)))
+        return dict(data=_command(harness,request))
+    BrowserUseExecutor._exchange=exchange
 
 
-def offline():
-    import c01
-    sys.addaudithook(c01.guard)
-    asyncio.run(lease_cases())
-    ROOT.mkdir(parents=True,exist_ok=True)
-    for site,path in (("unsplash","/photos/a-red-castle-ABC123"),
-                      ("openverse","/image/12345678-abcd-1234-abcd-123456789012/"),
-                      ("commons","/wiki/File:Red_castle.JPG")):
-        asyncio.run(replay(site,path))
-        asyncio.run(replay(site,path,True))
-        origin="https://"+urlsplit(SITES[site][0]).netloc
-        assert valid(site,origin+path)
-        for bad in ("https://external.invalid"+path,origin+"/login",origin+"/photos",
-                    origin+path+"?token=no",origin+path+"#other",SITES[site][0]):
-            assert not valid(site,bad)
-    subprocess.run(["node","--check"],input="const view="+VIEW+";",text=True,check=True)
-    assert not c01.BLOCKED
-    print("PASS offline 3 sites x (delivery + login stop), routes, scope, JS syntax; no browser, models or LangSmith")
-
-
-def main():
-    parser=argparse.ArgumentParser()
-    modes=parser.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--offline",action="store_true")
-    modes.add_argument("--site",choices=SITES)
-    args=parser.parse_args()
-    os.environ.update(LANGSMITH_TRACING="false",LANGCHAIN_TRACING_V2="false")
-    if args.offline:
-        offline()
-        return 0
-    out=ROOT/uuid4().hex
-    out.mkdir(mode=0o700,parents=True)
-    report=dict(site=args.site,result="NOT_VERIFIED",model_requests=0,langsmith=False)
-    print("evidence",out,flush=True)
+def run(backend,mode):
+    root=ROOT/uuid4().hex/backend
+    root.mkdir(parents=True)
+    app=web.Console(root,["--browser-url",URL,"--dev"],backend=backend)
+    app.prefix=(*app.prefix[:-3],str(HERE),"--child",mode,app.prefix[-1])
+    print("BATCH",root,flush=True)
     try:
-        asyncio.run(probe(args.site,out,report))
-    except (Stop,OpenCLIError,NavigationTimeout) as exc:
-        report.update(result="NOT_VERIFIED",reason=str(exc))
-    except Exception as exc:
-        report.update(result="NOT_VERIFIED",reason=type(exc).__name__)
-        code=re.search(r"net::ERR_[A-Z0-9_]+",str(exc))
-        if code:
-            report["network_error"]=code.group()
-    (out/"report.json").write_text(json.dumps(report,indent=2))
-    print(json.dumps(report))
-    return int(report["result"]!="PASS")
+        app.submit(dict(action="start",requirement="找有公开说明的作品",limit=15,browser_url=URL))
+        end=time.monotonic()+(600 if mode=="browser" else 160)
+        while time.monotonic()<end:
+            s=json.loads(app.snapshot())
+            if not s["busy"]:
+                break
+            time.sleep(.1)
+        assert s["phase"]=="finished" and s["message"]=="budget", str(s.get("diagnostic",s["message"]))[:1200]
+        assert s["used"]==s["reviewed"]==s["passed"]==15
+        folder=root/s["task_id"]
+        html=(folder/"final.html").read_text()
+        assert html==(folder/"live.html").read_text()
+        assert html.count("<article>")==html.count("data:image/png;base64,")==15
+        assert all(BASE+f"a/a{i:02}.html" in html for i in range(1,16))
+        ops=json.loads((folder/"operations.json").read_text())
+        assert set(ops)=={backend}
+        cmds={item["command"] for item in ops[backend]}
+        expected={"eval","click","scroll","screenshot"} if backend=="opencli" else {"inspect","click","scroll","crop"}
+        assert expected<=cmds and all(not r["error"] for r in ops[backend])
+        print("PASS",backend,mode,"15/15",folder,sorted(cmds),"model=0 trace=0",flush=True)
+    finally:
+        app.close()
 
 
 if __name__=="__main__":
-    sys.exit(main())
+    if sys.argv[1:2]==["--child"]:
+        mode=sys.argv[2]
+        assert mode in ("offline","browser") and sys.argv[3]=="--web-worker"
+        root=Path(sys.argv[sys.argv.index("--root")+1])
+        sys.exit(cli.main(sys.argv[4:],local_worker=partial(cli.run_web_worker,setup=lambda:setup(root,mode))))
+    os.environ.update(LANGSMITH_TRACING="false",LANGCHAIN_TRACING_V2="false")
+    parser=argparse.ArgumentParser()
+    opts=parser.add_mutually_exclusive_group(required=True)
+    opts.add_argument("--browser",action="store_true")
+    opts.add_argument("--offline",action="store_true")
+    parser.add_argument("--backend",choices=["opencli","browser-use"])
+    args=parser.parse_args()
+    for backend in ([args.backend] if args.backend else ["browser-use","opencli"]):
+        run(backend,"browser" if args.browser else "offline")

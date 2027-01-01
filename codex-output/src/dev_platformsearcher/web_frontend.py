@@ -59,9 +59,11 @@ def requirement(data):
 class Console:
     def __init__(self, root, source, prefix=CLI, *, backend="opencli", hybrid_first="opencli"):
         self.root = root.resolve()
+        self.result_inbox = None
         self.notice = "开始后会按本机配置调用模型。请只使用已授权内容。"
         self.prefill = ""
         self.metered = False
+        self.meter = None
         self.launched = time.monotonic()
         self.startup_timeout = 120 if prefix == CLI else None
         self.mode = "web"
@@ -99,7 +101,7 @@ class Console:
         if self.metered:
             from .quota import Budget
             meter = Budget()
-            if meter.used() >= meter.limit:
+            if meter.limit is not None and meter.used() >= meter.limit:
                 self.state.update(message="model_limit")
                 raise RuntimeError("model_limit")
         options = {}
@@ -206,7 +208,19 @@ class Console:
                 if code or self.state["phase"] not in ("finished","failed"):
                     self.state["phase"] = "failed"
                     self.state["message"] = self.state.get("error") or f"CLI 已退出（{code}），请查看服务终端"
-                self.proc = None
+                bundle_state = dict(self.state)
+                task_dir = self.task.directory if self.task else None
+            try:
+                if self.result_inbox is not None:
+                    from .result_bundle import export_result, report_screenshot
+                    folder = export_result(self.result_inbox,task_dir,bundle_state,self.backend,code,
+                                           screenshot=report_screenshot)
+                    print(f"[MediaScout] 回传包：{folder}",flush=True)
+            except Exception as exc:
+                print(f"[MediaScout] 回传包生成失败：{type(exc).__name__}",file=sys.stderr,flush=True)
+            finally:
+                with self.lock:
+                    self.proc = None
 
     def apply(self,row):
         s = self.state
@@ -266,10 +280,16 @@ class Console:
             source=cap[1],image=img[0] if img else None))
 
     def snapshot(self):
+        usage = None
+        if self.meter is not None:
+            try:
+                usage = dict(used=self.meter.used(), limit=self.meter.limit)
+            except sqlite3.Error:
+                usage = dict(used=None, limit=self.meter.limit)
         with self.lock:
             names = ("live.html",self.state.get("stage"),"final.html")
             reports = [n for n in names if self.task and n and (self.task.directory/n).is_file()]
-            return json.dumps(dict(self.state,reports=reports,busy=self.proc is not None,
+            return json.dumps(dict(self.state,model_usage=usage,reports=reports,busy=self.proc is not None,
                                   backend=self.backend,hybrid_first=self.hybrid_first),
                               ensure_ascii=False).encode()
 
@@ -417,15 +437,13 @@ def main(argv=None, *, packaged=False):
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--root",type=Path,default=runtime.tasks() if packaged else Path("tasks"))
     parser.add_argument("--platform")
+    parser.add_argument("--result-inbox",type=Path,help="每次任务结束后写入脱敏回传包")
     parser.add_argument("--backend", choices=("opencli","browser-use","hybrid"), default="opencli")
     parser.add_argument("--hybrid-first", choices=("opencli","browser-use"))
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--preset",choices=("unsplash",),help="Unsplash 红色城堡试点")
     source.add_argument("--browser-url",help="预填目标列表页地址，可在页面修改")
     source.add_argument("--feed",type=Path)
     args = parser.parse_args(argv)
-    if args.preset=="unsplash":
-        args.browser_url="https://unsplash.com/s/photos/red-castle"
     if not 1<=args.port<=65535:
         parser.error("端口应为 1–65535")
     if args.hybrid_first and args.backend!="hybrid":
@@ -444,9 +462,13 @@ def main(argv=None, *, packaged=False):
     if args.platform:
         options.extend(["--platform",args.platform])
     app = Console(args.root,options,backend=args.backend,hybrid_first=args.hybrid_first or "opencli")
+    app.result_inbox = args.result_inbox.resolve() if args.result_inbox else None
     if packaged:
         from .launcher import preflight
-        app.notice = "真实任务 · "+preflight(None if args.feed else args.backend)+" · "+str(app.root)
+        from .quota import Budget
+        notice = preflight(None if args.feed else args.backend)
+        app.meter = Budget()
+        app.notice = "真实任务 · "+notice.partition(" · ")[2]+" · "+str(app.root)
         app.metered = True
     serve(app,args.port)
 
@@ -485,7 +507,7 @@ __TARGET__
 <div class="row"><label>浏览上限 <input id="limit" required type="number" min="1" max="2147483647" value="3"></label>
 <button class="primary" id="start" disabled>开始采集</button></div>
 </form>
-<p id="source"></p><small>__NOTICE__</small>
+<p id="source"></p><strong id="usage" aria-live="polite"></strong><small>__NOTICE__</small>
 <details><summary>历史交付（刷新后更新）</summary>__HISTORY__</details>
 <div id="controls" hidden>
 <p id="current"></p><div class="row">
@@ -506,13 +528,15 @@ __TARGET__
 const $=id=>document.getElementById(id);
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text??'';return n};
 const phases={idle:'待开始',starting:'启动中',running:'采集中',finished:'已结束',failed:'任务失败'};
-const words={model_limit:"模型请求额度已用完",planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限'};
+const words={model_limit:"模型请求额度已用完",planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限',navigation_blocked:'浏览受阻 · 部分结果'};
 const names={'live.html':'实时结果','final.html':'最终交付'};
 let state={},lastFeed='',lastLinks='',pending=false;
 function link(url,text){
  const a=el('a',text);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a
 }
 function render(s){
+ const usage=s.model_usage;
+ $('usage').textContent=usage?'模型请求已用 '+(usage.used??'读取失败')+'/'+(usage.limit??'不限')+' · ':'';
  const running=s.phase==='running',base='/task/'+s.task_id+'/';
  if(s.task_id!==state.task_id||!running)$('change').hidden=true;
  state=s;

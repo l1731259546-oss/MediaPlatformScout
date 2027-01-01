@@ -15,7 +15,7 @@ from .work_store import WorkStore
 PUBLISH_MS = 1000
 REFRESH_SECONDS = 1
 REASONS = {"model_limit":"模型请求额度已用完","budget":"浏览额度已用完","source_exhausted":"探索已结束","terminated":"用户已终止",
-           "cancelled":"任务已取消","failed":"执行失败"}
+           "navigation_blocked":"浏览受阻 · 部分结果","access_restricted":"访问受限 · 部分结果","cancelled":"任务已取消","failed":"执行失败"}
 STYLE = """
 body{margin:auto;max-width:760px;padding:4vw;background:#f5f4ef;color:#183732;
 font:16px/1.65 system-ui,sans-serif;overflow-wrap:anywhere}

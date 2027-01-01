@@ -1,5 +1,6 @@
 """OpenCLI pilot: borrow B18 targets only. No adapter, launch or fallback commands."""
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import runtime
+from .browser_operations import OBSERVE, CapabilityError, button, observation
 from .browser_session import BrowserSession, WaitingForUser
 from .task_state import BudgetExhausted, WorkKey
 from .work_store import WorkStore
@@ -175,7 +177,29 @@ class OpenCLIExecutor:
                 state = await self._call(tab, name, "state")
                 if not isinstance(state, dict) or state.get("url") != expected or page.url != expected:
                     raise OpenCLIError("bound_url_mismatch")
-                if command == "open":
+                if command in ("inspect","scroll","crop","click"):
+                    from .browser_operations import CONTROLS, crop_screenshot
+                    view = observation(await self._call(tab,name,"eval",OBSERVE),expected)
+                    result = view
+                    if command != "inspect":
+                        before,ref = args
+                        if before["y"]!=view["y"] or before["viewport"]!=view["viewport"] or before["modal"]!=view["modal"]:
+                            raise CapabilityError("stale_view")
+                        if command=="scroll":
+                            await self._call(tab,name,"scroll","down","--amount",str(max(1,int(view["viewport"][1]*.7))))
+                        else:
+                            node=before["nodes"][ref]
+                            if node not in view["nodes"]:
+                                raise CapabilityError("stale_reference")
+                            if command=="click":
+                                button(node,view["modal"])
+                                await self._call(tab,name,"click",CONTROLS,"--nth",str(node["index"]))
+                            elif node["type"]=="media":
+                                encoded=await self._call(tab,name,"screenshot")
+                                result=await asyncio.to_thread(crop_screenshot,encoded,view["viewport"],node["box"])
+                            else:
+                                raise CapabilityError("invalid_media_reference")
+                elif command == "open":
                     result = await self._open(page, tab, name, args[0])
                 else:
                     result = await self._call(tab, name, command, *args)
@@ -202,6 +226,14 @@ class OpenCLIExecutor:
             self._stopped = True
             raise
 
+    async def observe(self, tab, url):
+        return await self._step(tab,url,"inspect")
+
+    async def operate(self, tab, view, action, ref=None):
+        if action not in ("scroll","click","crop"):
+            raise CapabilityError("unsupported_opencli_action")
+        return await self._step(tab,view["url"],action,view,ref)
+
     async def _read(self, tab, url, key=None):
         if self._stopped:
             raise OpenCLIError("executor_stopped")
@@ -212,8 +244,8 @@ class OpenCLIExecutor:
             status = await self.session.navigate(self.platform, tab, url)
             if isinstance(status, WaitingForUser):
                 return status
-            if status != 200:
-                raise OpenCLIError("navigation_failed")
+            if status not in (200, 202):
+                raise OpenCLIError(f"navigation_http_{status}")
             async def verify(page):
                 if page.url != url:
                     raise OpenCLIError("navigation_unconfirmed")
@@ -233,7 +265,7 @@ class OpenCLIExecutor:
                 return opened
         if key:
             self.store.task.enter_detail(key)
-        view = await self._step(tab, url, "snapshot")
+        view = await self.observe(tab,url) if self.session_navigation else await self._step(tab, url, "snapshot")
         if isinstance(view, WaitingForUser):
             return view
         if not view:
@@ -259,4 +291,9 @@ class OpenCLIExecutor:
             view = await self._read("detail", url, key)
             if isinstance(view, WaitingForUser):
                 return view
-            return self.store.save(key, url, **package(view))
+            data = package(view)
+            if inspect.isawaitable(data):
+                data = await data
+            if isinstance(data, WaitingForUser):
+                return data
+            return self.store.save(key, url, **data)

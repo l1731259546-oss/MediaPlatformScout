@@ -43,9 +43,9 @@ prove 的 finally 自动停服务、收回 CLI、删除 seed.json。muse 先结�
 codex-output/.venv/bin/python -B .cursor/skills/verify-media-platform-scout/scripts/verify.py muse
 ```
 
-## P5 · 当前公开站点试点
+## P5 · 通用浏览器操作层
 
-按 [公开站验证卡](features/public-sites.md) 和 [Muse M5](MUSE.md#m5) 逐站资格检查。优先 Unsplash，其次 Openverse、Wikimedia Commons。每次只测一站一件，停止于首个通过且人工核图一致的站点。先回传检查结果，选站后复用同一站点规则接 Web，再核对 8 次剩余模型硬限额。禁止测试自动升级为模型运行。
+按[双后端验证卡](features/public-sites.md)和 [M5](MUSE.md#m5) 分别验证 OpenCLI 和 Browser Use。只用手动输入或明确传入的授权网址，禁止添加站点预设、静默后备或绕过访问限制。
 
 ## P4 · Pinterest 已归档，停止执行
 

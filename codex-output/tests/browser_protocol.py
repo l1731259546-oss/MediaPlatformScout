@@ -1,0 +1,180 @@
+"""Offline reference/stop contract and synthetic DOM probe, with no browser or network."""
+import asyncio
+from copy import deepcopy
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from dev_platformsearcher.browser_collection import BrowserFeed, permitted, ref
+from dev_platformsearcher.browser_operations import OBSERVE, CapabilityError, button, observation
+from dev_platformsearcher.browser_session import WaitingForUser
+from dev_platformsearcher.browser_use_executor import _command, BrowserUseError
+from dev_platformsearcher.task_planning import ResponseError
+
+URL="https://example.invalid/list"
+
+
+def dom():
+    # Evaluate the actual shared observation with synthetic DOM primitives in Node.
+    result=subprocess.run(["node"],input="""
+const scan=()=>"""+OBSERVE+""";
+const location=new URL('https://example.invalid/list');
+const scrollY=0,innerWidth=800,innerHeight=600,getComputedStyle=()=>({visibility:'visible',opacity:1});
+let covered=false, login=false, publicContent=true;
+function element(text,tag,top){
+ return {innerText:text,tagName:tag,disabled:false,closest:()=>null,contains:x=>x===this,
+ getAttribute:()=>null,querySelector:()=>null,getBoundingClientRect:()=>({left:10,top,right:200,bottom:top+60})};
+}
+const a=Object.assign(element('Visible','A',0),{href:'https://example.invalid/view?key=1',
+ protocol:'https:',relList:{contains:()=>false},hasAttribute:()=>false});
+const b=element('Load more','BUTTON',100);
+const password=element('','INPUT',300);
+const img=Object.assign(element('','IMG',200),{complete:true,naturalWidth:200});
+for(const e of [a,b,img,password]) e.contains=x=>x===e;
+const document={title:'List',readyState:'complete',documentElement:{scrollHeight:600},
+ elementFromPoint:(x,y)=>covered?null:y<100?a:y<200?b:y<300?img:password,
+ querySelectorAll:s=>s.startsWith('input')?(login?[password]:[]):
+ s==='a[href], img, video, canvas'?(publicContent?[a,img]:[]):s==='a[href]'?[a]:s.startsWith('button,')?[b]:s.startsWith('img,')?[img]:[]};
+let data=scan();
+login=true;
+if(scan().loginOnly)throw Error('inline login blocked public content');
+publicContent=false;
+if(!scan().loginOnly)throw Error('login-only page allowed');
+covered=true;
+if(scan().nodes.length)throw Error('occlusion');
+console.log(JSON.stringify(data));
+""",text=True,stdout=subprocess.PIPE,check=True)
+    data=observation(json.loads(result.stdout),URL)
+    assert [n["type"] for n in data["nodes"]]==["link","button","media"]
+    return data
+
+
+async def run():
+    data=dom()
+    assert permitted(URL,("https","example.invalid"))
+    for url in ["https://outside.invalid","javascript:alert(1)","https://a:b@example.invalid"]:
+        assert not permitted(url,("https","example.invalid"))
+    for bad in [True,-1,4,"1.5","return document.cookie"]:
+        try:
+            ref(bad,{0,1,2})
+        except ResponseError:
+            continue
+        raise AssertionError(bad)
+    for text in ("Delete","Buy","Sign in","Download"):
+        try:
+            button(dict(type="button",name=text),False)
+        except CapabilityError:
+            continue
+        raise AssertionError(text)
+    stale=deepcopy(data)
+    stale["nodes"][1]["name"]="Buy"
+    h=SimpleNamespace(current_tab=lambda:dict(targetId="1"),switch_tab=lambda *a,**k:None,
+                      page_info=lambda:dict(url=URL),js=lambda _:stale)
+    try:
+        _command(h,dict(target="1",expected=URL,action="click",node=data["nodes"][1],
+                        viewport=data["viewport"],y=0,modal=False))
+    except BrowserUseError as exc:
+        assert str(exc)=="stale_reference"
+    else:
+        raise AssertionError("stale click")
+    task=SimpleNamespace(visited=lambda:[],progress=lambda:SimpleNamespace(requirement=SimpleNamespace(version=1)))
+    owner=SimpleNamespace(plan=SimpleNamespace(collector_instruction=lambda _: "read"))
+    service=SimpleNamespace(task=task,exploration=owner,stopping=False,browser=SimpleNamespace(config=SimpleNamespace(max_tabs=2)))
+    driver=SimpleNamespace(feed=AsyncMock(return_value=data),observe=AsyncMock(return_value=data),
+                           operate=AsyncMock(return_value=data))
+    feed=BrowserFeed(service,driver,lambda:driver,"example.invalid",URL)
+    with patch("asyncio.sleep",AsyncMock()),patch("dev_platformsearcher.browser_collection.ask",
+              AsyncMock(return_value=dict(works=[0,0],action="end",target=None))):
+        short=deepcopy(data)
+        short["nodes"].pop(1)
+        driver.feed.return_value=driver.observe.return_value=short
+        assert len(await feed.fetch("x"))==1
+        assert await feed.fetch("x") is None and driver.observe.await_count==2
+        driver.observe.return_value=WaitingForUser("login")
+        assert isinstance(await feed.fetch("x"),WaitingForUser)
+        with patch.object(driver,"observe",AsyncMock(side_effect=CapabilityError("missing"))):
+            try:
+                await feed.fetch("x")
+            except CapabilityError as exc:
+                assert str(exc)=="missing"
+            else:
+                raise AssertionError("silent fallback")
+        driver.operate.assert_not_called()
+    feed.version = 1
+    modal = dict(data,modal=True,loginOnly=True,nodes=[dict(type="button",name="Close")])
+    driver.observe.return_value = data
+    with patch("asyncio.sleep",AsyncMock()):
+        assert await feed.unobstructed("feed",modal) is data
+        driver.operate.assert_awaited_once_with("feed",modal,"click",0)
+        assert isinstance(await feed.unobstructed("feed",modal),WaitingForUser)
+        assert isinstance(await feed.unobstructed("feed",dict(data,loginOnly=True)),WaitingForUser)
+    driver.operate.reset_mock()
+    for corrected in (True, False):
+        invalid = dict(works=[99],action="scroll",target=None)
+        retry = AsyncMock(side_effect=[invalid,dict(works=["0"],action="end",target=None)
+                                       if corrected else dict(works=[99,0],action="next",target=99)])
+        sparse = deepcopy(short)
+        sparse["nodes"].insert(0,deepcopy(sparse["nodes"][-1]))
+        driver.feed.return_value = sparse
+        retry_feed = BrowserFeed(service,driver,lambda:driver,"example.invalid",URL)
+        with patch("dev_platformsearcher.browser_collection.ask",retry):
+            try:
+                batch = await retry_feed.fetch("x")
+                assert len(batch)==1 and batch[0].source==short["nodes"][0]["url"]
+                if not corrected:
+                    assert retry_feed.pending[:2]==("wait",None)
+            finally:
+                driver.operate.assert_not_called()
+        assert retry.await_count==2
+        assert "上次引用无效" in retry.await_args.args[2]
+        assert list(retry.await_args.args[3]["objects"]) == [0]
+        assert retry.await_args.args[3]["allowed_refs"] == dict(works=[0],next=[0],more=[])
+        driver.operate.assert_not_called()
+    rejected = AsyncMock(return_value=dict(works=[99],action="next",target=99))
+    driver.observe.return_value = sparse
+    retry_feed = BrowserFeed(service,driver,lambda:driver,"example.invalid",URL)
+    with patch("asyncio.sleep",AsyncMock()),patch("dev_platformsearcher.browser_collection.ask",rejected):
+        try:
+            await retry_feed.fetch("x")
+        except CapabilityError as exc:
+            assert str(exc)=="collector_no_valid_work_references"
+        else:
+            raise AssertionError("invalid references must stop after bounded recovery")
+    assert rejected.await_count==6 and not retry_feed.seen
+    driver.operate.assert_not_called()
+    next_url = URL+"?page=2"
+    next_only = dict(data,nodes=[dict(data["nodes"][0],url=next_url,rel="next")])
+    next_view = dict(data,url=next_url)
+    pager = SimpleNamespace(feed=AsyncMock(side_effect=[next_only,next_view]),
+                            operate=AsyncMock())
+    paging = BrowserFeed(service,pager,lambda:pager,"example.invalid",URL)
+    with patch("dev_platformsearcher.browser_collection.ask",AsyncMock(side_effect=[
+            dict(works=[],action="end",target=None),dict(works=[0],action="end",target=None)])):
+        assert len(await paging.fetch("x"))==1
+        assert paging.url==next_url and pager.feed.await_count==2
+        pager.operate.assert_not_called()
+    # Browser rendering and virtualized lists often remain identical for a few
+    # observations after a scroll. They should keep waiting until a real timeout.
+    stall_driver=SimpleNamespace(feed=AsyncMock(return_value=data),observe=AsyncMock(return_value=data),
+                                 operate=AsyncMock(return_value=None))
+    stall_feed=BrowserFeed(service,stall_driver,lambda:stall_driver,"example.invalid",URL)
+    wait_ticks=[]
+    async def ticking(_):
+        wait_ticks.append(1)
+    with patch("asyncio.sleep",side_effect=ticking),patch(
+            "dev_platformsearcher.browser_collection.ask",
+            AsyncMock(return_value=dict(works=[],action="scroll",target=None))):
+        try:
+            await stall_feed.fetch("x")
+        except CapabilityError as exc:
+            assert str(exc)=="feed_stalled"
+        else:
+            raise AssertionError("unchanged page was mistaken for new content")
+    assert len(wait_ticks)>=12
+    print("PASS DOM visibility, safe actions, stale ref, dedup, end, delayed feed, bounded stall, wait, no fallback")
+
+
+if __name__=="__main__":
+    asyncio.run(run())

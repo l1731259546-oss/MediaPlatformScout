@@ -34,6 +34,10 @@ class PageResult:
     reason: str = ""
 
 
+class BrowserBatch(list[Listing]):
+    """Current references already selected by this exploration's Collector."""
+
+
 class Exploration:
     """Feed one page at a time and report completed decisions by capture ID."""
 
@@ -119,7 +123,7 @@ class Exploration:
             return PageResult((), "replan" if self.escalated else "stop", self.direction)
         allowed = {p.casefold() for p in self.plan.platforms}
         page = [x for x in listings if x.key.platform.casefold() in allowed]
-        selected = self._select(instruction, page)
+        selected = set(range(len(page))) if isinstance(listings,BrowserBatch) else self._select(instruction, page)
         fresh = []
         for i, item in enumerate(page):
             if not self.plan.collector_instruction(task):

@@ -25,6 +25,7 @@ from dev_platformsearcher.work_store import WorkStore
 BASE = "https://scout.invalid/"
 SITE = CODE/"fixtures/browser-pilot/site"
 from dev_platformsearcher import cli
+import fixture_source
 from dev_platformsearcher.browser_session import BrowserSession
 
 ROOT = CODE.parent/".scratch/tmp/c11"
@@ -149,10 +150,14 @@ class FakePage:
             if self is p:
                 session._statuses[name] = status
         return SimpleNamespace(status=status)
+    async def wait_for_function(self, expression, *, polling, timeout):
+        assert "document.readyState" in expression and polling > 0 and timeout > 0
+        assert self.url != "about:blank"
+
     async def evaluate(self,script):
-        if script == cli._LINKS:
+        if script == fixture_source._LINKS:
             return self.data
-        assert script == cli._MEDIA
+        assert script == fixture_source._MEDIA
         media,missing = [],[]
         video = "<video" in self.html
         for f in re.findall(r'(?:src|poster)="([^"]+\.(?:png|vtt))"',self.html):
@@ -251,7 +256,9 @@ class Endpoint:
         return c05.response(req,data,len(text))
 
 
-def setup(root,mode,case,manual):
+def setup(root,mode,case,manual,*,benchmark=True):
+    if benchmark:
+        STACK.enter_context(patch.object(cli,"browser_pages",fixture_source.browser_pages))
     if mode=="live":
         c01.setup(SimpleNamespace(offline=False,readback=False))
         assert all(os.environ["MPS_"+r+"_MODEL"]==c01.MODEL for r in ("ORCHESTRATOR","COLLECTOR","REVIEWER"))

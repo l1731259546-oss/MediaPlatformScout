@@ -104,6 +104,25 @@ def files(root):
     print("PASS SQLite, short sharing violation, profile locking", "native" if WIN else "simulated")
 
 
+def unlimited_budget(root):
+    from dev_platformsearcher.quota import Budget
+    with patch.dict(os.environ,{"MPS_HOME":str(root),"MPS_MODEL_LIMIT":"unlimited",
+                                "MPS_BUDGET_ID":"windows-unlimited"}):
+        meter = Budget()
+        assert meter.limit is None
+        for _ in range(3):
+            meter.reserve("collector")
+        assert Budget().used() == 3
+        with patch.dict(os.environ,{"MPS_MODEL_LIMIT":"100"}):
+            try:
+                Budget()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("existing budget changed")
+    print("PASS unlimited budget preserves accounting and batch policy")
+
+
 async def echo():
     proc = await asyncio.create_subprocess_exec(sys.executable,"-I","-X","utf8","-c",
         "import sys;print(sys.stdin.readline().strip())",stdin=asyncio.subprocess.PIPE,
@@ -165,6 +184,7 @@ if __name__=="__main__":
         settings(root)
         compatibility(root)
         files(root)
+        unlimited_budget(root)
         if options.browser:
             runtime.configure()
             with patch.dict(os.environ,{"MPS_HOME":str(root),"LANGSMITH_TRACING":"false",

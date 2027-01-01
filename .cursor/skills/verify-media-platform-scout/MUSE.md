@@ -166,17 +166,8 @@ uv run --no-sync --env-file .env python -m dev_platformsearcher.web_frontend \
 
 <a id="m5"></a>
 
-## M5 · 改测无需登录的图片站
+## M5 · 通用双后端验证
 
-在有 OpenCLI Bridge 和 Chromium 的宿主机执行。关闭前一批产品浏览器，保留其证据。每站新建临时匿名 profile，无企业或个人登录态。只测试允许访问、取图和处理的公开作品。第一轮在仓库根目录执行以下命令，不加载 .env。
+在 codex-output 运行 [README 中的模拟站命令](../../../codex-output/README.md) 所述流程。先分别运行两条 --browser 检查，确认后端自己的动作记录、15 个详情和两份 HTML。不得把 --offline 的结果计作已验证真实浏览器。
 
-```bash
-cd codex-output
-xvfb-run -a uv run --no-sync --no-env-file python -B tests/public_sites.py --site unsplash
-```
-
-仅当前站未通过时，换为 `--site openverse`，再考虑 `--site commons`。不并发、不在同站反复尝试。若 Bridge、代理、显示服务等共同前置失败，停下修复环境。遇到限制、登录或验证码，结束该站测试，不绕过。首个合格站即停。
-
-读取终端 evidence 指向的私有目录。核对 report.json、feed.png、detail.png 和落盘媒体。确认搜索卡片与主图是同一公开作品，内容能看清，非广告、头像或推荐图。无须预先确保满足红色城堡的审核条件。若报告为 visible_crop，只能证明屏幕可见区域可取，不等于原图可读。回传站点、阶段、原因、搜索及详情 HTTP 状态、卡片数、图片方式、核图结果和相对路径。不要回传登录材料或未授权图片。
-
-**本次停点** 先交回上述结果，不能直接点工作台开始。Unsplash 已与正式入口共用卡片和主图识别，其他站仍须接线。选站后需接入胜出站点规则、验证当前站来源和作品 ID、媒体匹配、最多 3 件及正式入口的请求拦截。下阶段由 Muse 操作 Web，按 [P5](features/public-sites.md) 逐项验收。
+真实复测经批准后使用同一模型批次、相同任务、同一授权列表页、等价登录态。先运行 `uv run --no-sync mediascout web --backend opencli`，手填目标地址、需求和 15 件上限。保存任务 ID 和前后账本读数。停止工作台后换 `--backend browser-use`。沿用原 100 次总账本，包括以往支出，余额不足先停。登录或限制按验证卡处理。不得对外分享原始页面、凭据和敏感追踪内容。

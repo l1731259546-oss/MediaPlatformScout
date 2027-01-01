@@ -42,9 +42,13 @@ def error_detail(exc):
             frames.append(f"{name}:{line} in {code.co_name}")
             if name=="cli.py" and code.co_name=="fetch":
                 stage = "Collector · 获取列表"
-            elif name=="cli.py" and code.co_name=="links":
-                stage = "Collector · 解析作品链接"
-            elif name=="browser_session.py" and code.co_name in ("open_page","_inspect","_pin_access"):
+            elif name=="browser_collection.py":
+                stage = "Collector · " + ("提取详情" if code.co_name in ("package","resolve") else "页面观察与判断")
+            elif name=="browser_operations.py":
+                stage = "Collector · 浏览器操作能力"
+            elif name=="browser_use_executor.py":
+                stage = "Collector · Browser Use 调度"
+            elif name=="browser_session.py" and code.co_name in ("open_page","_inspect"):
                 stage = "Collector · 页面导航" if code.co_name=="open_page" else "Collector · 检查页面"
             elif name=="task_planning.py":
                 stage = "Orchestrator · 规划"

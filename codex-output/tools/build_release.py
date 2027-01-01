@@ -36,7 +36,7 @@ def build():
         bundle.mkdir(parents=True)
         (bundle/"VERSION").write_text(version+"\n")
         for path in [root/"pyproject.toml",root/"README.md",*(root/rel for rel in sorted(set(git("ls-files",pkg.as_posix()).splitlines()) |
-                {(pkg/(m+".py")).as_posix() for m in ("demo","quota","runtime","launcher","diagnostics")}) if rel.endswith(".py"))]:
+                {(pkg/(m+".py")).as_posix() for m in ("demo","quota","runtime","launcher","diagnostics","browser_operations","browser_collection","result_bundle")}) if rel.endswith(".py"))]:
             shutil.copyfile(path,stage/path.relative_to(root))
         for rel in git("ls-files","skills/collector").splitlines():
             if not rel.endswith(".md"):
