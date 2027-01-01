@@ -181,10 +181,14 @@ class BrowserUseExecutor:
 
     async def _exchange(self, line):
         p = self._process
-        async with asyncio.timeout(35):
-            p.stdin.write((line+"\n").encode())
-            await p.stdin.drain()
-            raw = await p.stdout.readline()
+        try:
+            async with asyncio.timeout(35):
+                p.stdin.write((line+"\n").encode())
+                await p.stdin.drain()
+                raw = await p.stdout.readline()
+        except TimeoutError:
+            phase = "command" if line.startswith("{") else "connect"
+            raise BrowserUseError(f"driver_{phase}_timeout") from None
         if not raw:
             raise BrowserUseError("driver_disconnected")
         try:

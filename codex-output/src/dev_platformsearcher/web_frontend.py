@@ -143,6 +143,8 @@ class Console:
         summary = report.splitlines()[0]
         if self.state.get("error") != summary or not self.state.get("diagnostic"):
             self.startup(report)
+        self.state["failure_detail"] = {key:data[key] for key in
+            ("error","error_message","error_stage","error_stack","error_chain") if key in data}
         self.state.update(phase="failed", waiting="", agents={}, error=summary,
                           message=summary, diagnostic=report)
 
@@ -152,7 +154,8 @@ class Console:
                 return
             message = f'任务启动超时（{self.startup_timeout}s）· {self.state["startup_stage"]}'
             self.startup(message)
-            self.state.update(phase="failed",error=message)
+            self.state.update(phase="failed",error=message,
+                              failure_detail={"error":"WorkerStartupTimeout"})
         self.kill_worker(proc)
 
     def kill_worker(self, proc):
@@ -298,7 +301,7 @@ class Console:
         with self.lock:
             names = ("live.html",self.state.get("stage"),"final.html")
             reports = [n for n in names if self.task and n and (self.task.directory/n).is_file()]
-            return json.dumps(dict(self.state,result_status=self.result_status,model_usage=usage,reports=reports,busy=self.proc is not None,
+            return json.dumps(dict({k:v for k,v in self.state.items() if k!="failure_detail"},result_status=self.result_status,model_usage=usage,reports=reports,busy=self.proc is not None,
                                   backend=self.backend,hybrid_first=self.hybrid_first),
                               ensure_ascii=False).encode()
 

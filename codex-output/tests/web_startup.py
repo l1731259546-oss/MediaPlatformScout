@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import time
 from uuid import uuid4
+from unittest.mock import patch
+from zipfile import ZipFile
 
 from dev_platformsearcher import web_frontend as web
 
@@ -43,6 +45,10 @@ def test(stall,fail):
     app.prefix = (*app.prefix[:-3],str(Path(__file__).resolve()),"--child",
                   "stall" if stall else "error" if fail else "normal",app.prefix[-1])
     start = time.monotonic()
+    if fail:
+        app.result_inbox = root/"inbox"
+    screenshot = patch("dev_platformsearcher.result_bundle.report_screenshot",return_value=None)
+    screenshot.start()
     try:
         app.submit(dict(action="start", requirement=c11.REQUEST,limit=3,browser_url=c11.BASE+"page0"))
         proc = app.proc
@@ -60,6 +66,16 @@ def test(stall,fail):
             assert all(v in state["diagnostic"] for v in ("页面导航","Error","ERR_CONNECTION_REFUSED","broken_navigation"))
             assert all(v not in str(state) for v in ("privateQuery","fakePass","syntheticSecret","fakeToken"))
             assert "接入任务源与事件流 · Error" not in state["message"]
+            ready, = app.result_inbox.glob("*/ready.json")
+            with ZipFile(ready.with_name("result.zip")) as bundle:
+                failure = json.loads(bundle.read("logs/diagnostics.json"))["failure"]
+                assert failure["type"]=="Error" and failure["stage"]=="Collector · 页面导航"
+                assert any("broken_navigation" in frame for frame in failure["stack"])
+                summary = bundle.read("summary.md").decode()
+                assert "broken_navigation" in summary and "ERR_CONNECTION_REFUSED" in summary
+                for name in bundle.namelist():
+                    payload = bundle.read(name)
+                    assert all(v.encode() not in payload for v in ("privateQuery","fakePass","syntheticSecret","fakeToken"))
         elif stall:
             assert 119 <= elapsed < 140 and state["phase"]=="failed", state
             assert "启动超时" in state["message"] and "Chromium" in state["message"]
@@ -74,6 +90,7 @@ def test(stall,fail):
         print(root,report,flush=True)
     finally:
         app.close()
+        screenshot.stop()
 
 
 if __name__=="__main__":

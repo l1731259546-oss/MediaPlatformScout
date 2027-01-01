@@ -20,7 +20,27 @@ RESULTS = {"budget", "source_exhausted", "terminated", "cancelled", "failed",
 DIAGNOSTIC_CODES = re.compile(
     r"\b(?:http_[1-5][0-9]{2}|ERR_[A-Z_]+|document_commit|document_readiness|"
     r"navigation_tls_verification_failed|feed_stalled|pagination_cycle|"
-    r"collector_no_valid_work_references|invalid_observation_reference)\b")
+    r"collector_no_valid_work_references|invalid_observation_reference|"
+    r"driver_(?:connect|command|shutdown)_timeout|dispatch_timeout_[a-z_]+)\b")
+
+
+ERROR_TYPE = re.compile(r"[A-Za-z_]\w{0,79}",re.ASCII)
+STACK_FRAME = re.compile(r"[A-Za-z0-9_.<>-]{1,100}:\d{1,8} in [A-Za-z0-9_.<>-]{1,100}")
+STAGES = {"Collector · 获取列表","Collector · 提取详情","Collector · 页面观察与判断",
+          "Collector · 浏览器操作能力","Collector · Browser Use 调度","Collector · 页面导航",
+          "Collector · 检查页面","Collector · OpenCLI 调度","Orchestrator · 规划","Reviewer · 审核"}
+
+
+def safe_failure(data):
+    kind = data.get("error")
+    if not isinstance(kind,str) or not ERROR_TYPE.fullmatch(kind):
+        return None
+    stack = data.get("error_stack") or []
+    chain = data.get("error_chain") or []
+    return dict(type=kind,stage=data.get("error_stage") if data.get("error_stage") in STAGES else None,
+                stack=[frame for frame in stack[-32:] if STACK_FRAME.fullmatch(frame)],
+                chain=[entry["type"] for entry in chain[:10]
+                       if ERROR_TYPE.fullmatch(entry.get("type",""))])
 
 
 def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None):
@@ -35,6 +55,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     final_exists = bool(task_dir and (Path(task_dir)/"final.html").is_file())
     events = []
     codes = set()
+    failure = safe_failure(state.get("failure_detail",{}))
     if task_dir:
         db = Path(task_dir)/"task.sqlite3"
         try:
@@ -47,6 +68,10 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                     # page content, arbitrary PII or paths which regex cannot sanitize.
                     for field in ("error_message","reason"):
                         codes.update(DIAGNOSTIC_CODES.findall(redact(data.get(field,""))))
+                    if kind=="finished":
+                        saved = safe_failure(data)
+                        if saved and (not failure or saved["stack"]):
+                            failure = saved
                     if kind in {"started","activity","review","finished","work","page"}:
                         entry = dict(seq=seq,time_ns=ns,kind=kind)
                         entry.update({k:data[k] for k in COUNTS if type(data.get(k)) is int})
@@ -60,10 +85,14 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
         except (sqlite3.Error, ValueError):
             codes.add("event_log_unavailable")
     codes.update(DIAGNOSTIC_CODES.findall(redact(state.get("diagnostic",""))))
+    if reason=="failed" and not failure:
+        failure = dict(type="WorkerExitWithoutException" if exit_code else "FailureWithoutException",
+                       stage=None,stack=[],chain=[])
+    diagnostic = dict(codes=sorted(codes),failure=failure)
     summary = dict(schema=1, run_id=run_id, task_id=state.get("task_id") or None,
                    created_at=datetime.now(timezone.utc).isoformat(), backend=backend,
                    phase=state["phase"], reason=reason, worker_exit=exit_code,
-                   counts=counts, local_final_html=final_exists, diagnostics=sorted(codes),
+                   counts=counts, local_final_html=final_exists, diagnostics=sorted(codes), failure=failure,
                    omissions=["原始网页截图、作品图像、完整网址及原始文本留在本机"])
     # Build a passive HTML summary. The original report may embed private
     # images or unrecognized personal information, so never copy it wholesale.
@@ -77,10 +106,21 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     archive = folder/"result.zip"
     with zipfile.ZipFile(archive,"w",compression=zipfile.ZIP_DEFLATED) as out:
         out.writestr("manifest.json", json.dumps(summary,ensure_ascii=False,indent=2))
-        out.writestr("summary.md", "# 测试结果\n\n" + f"{reason} · {counts}\n")
+        markdown = "# 测试结果\n\n" + f"{reason} · {counts}\n"
+        if failure:
+            markdown += f"\n## 失败诊断\n\n异常类型：{failure['type']}\n"
+            if failure["stage"]:
+                markdown += f"\n阶段：{failure['stage']}\n"
+            if codes:
+                markdown += "\n诊断代码：" + ", ".join(sorted(codes)) + "\n"
+            if failure["stack"]:
+                markdown += "\n```text\n" + "\n".join(failure["stack"]) + "\n```\n"
+            else:
+                markdown += "\n没有收到可导出的异常堆栈。\n"
+        out.writestr("summary.md",markdown)
         out.writestr("html/final.html" if final_exists else "html/partial.html", view)
         out.writestr("logs/events.jsonl", "".join(json.dumps(e,ensure_ascii=False)+"\n" for e in events))
-        out.writestr("logs/diagnostics.json", json.dumps(sorted(codes)))
+        out.writestr("logs/diagnostics.json", json.dumps(diagnostic,ensure_ascii=False,indent=2))
         if image:
             out.writestr("screenshots/report.png",image)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
