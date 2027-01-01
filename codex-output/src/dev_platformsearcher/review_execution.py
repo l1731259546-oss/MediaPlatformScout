@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import re
 from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -16,6 +17,14 @@ class InputPlan:
     visuals: int
     chars: int
     tail: bool = False
+
+
+def _missing_visuals_only(reason):
+    clauses = [clause.strip() for clause in re.split(r"[，。；、,;]",reason) if clause.strip()]
+    return bool(clauses) and all(re.fullmatch(
+        r"(?:无可确认的作品预览|无可用画面|缺少(?:作品)?(?:预览(?:图)?|画面|图片)|"
+        r"无图可核实|无法(?:目视)?核实(?:作品)?(?:画面|预览|图片)?)+",clause)
+        for clause in clauses)
 
 
 class ReviewExecutor:
@@ -108,6 +117,9 @@ class ReviewExecutor:
                         raise ResponseError("reviewer", "invalid_decision")
                     if not 0 < len(obj["reason"]) <= self.budget.max_reason_chars:
                         raise ResponseError("reviewer", "invalid_reason_length")
+                    if (obj["decision"]=="不通过" and len(messages[-1].content)==1
+                            and _missing_visuals_only(obj["reason"])):
+                        raise ResponseError("reviewer","missing_visuals_only_rejection")
                     obj["evidence_note"] = "，".join(filter(None,[note,obj["evidence_note"].strip()]))
             except ResponseError as exc:
                 obj = {"error": exc.code}

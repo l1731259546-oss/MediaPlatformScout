@@ -73,6 +73,34 @@ async def run():
         await executor.__aexit__(None,None,None)
     assert executor._tmp.cleanup.call_count==3
     log.return_value.warning.assert_called_once_with("browser_use_temp_cleanup_permission_denied")
+    from langchain_core.messages import AIMessage
+    from tempfile import TemporaryDirectory
+    from dev_platformsearcher.config import MediaBudget, ReviewBudget
+    from dev_platformsearcher.review_execution import ReviewExecutor
+    from dev_platformsearcher.reviewer import _PROMPT
+    from dev_platformsearcher.task_state import TaskState
+    from dev_platformsearcher.work_store import WorkStore
+    scratch = Path(__file__).resolve().parents[2]/".scratch"/"tmp"
+    scratch.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=scratch) as tmp:
+        job = TaskState.create(Path(tmp),"寻找二次元角色",1)
+        key = WorkKey("fixture","anime")
+        job.enter_detail(key)
+        works = WorkStore(job)
+        capture = works.save(key,URL,metadata={"title":"Blu-Anime Girl"},missing=("无可确认的作品预览",))
+        model = SimpleNamespace(ainvoke=AsyncMock(side_effect=[
+            AIMessage(content=json.dumps(dict(decision="不通过",reason="无可确认的作品预览无可用画面",evidence_note=""))),
+            AIMessage(content=json.dumps(dict(decision="通过",reason="据标题是二次元角色",evidence_note="未目视复核"))),
+        ]))
+        reviewer = ReviewExecutor(works,{"model":model,"system_prompt":_PROMPT},ReviewBudget(MediaBudget(4,4000,4),MediaBudget(4,4000,4),50))
+        async def inline(function,*args):
+            return function(*args)
+        with patch("asyncio.to_thread",side_effect=inline):
+            first = await reviewer.attempt(capture,1)
+            assert first.error=="reviewer.missing_visuals_only_rejection" and first.decision is None
+            second = await reviewer.attempt(capture,1,plan=reviewer.initial(capture))
+            assert second.decision=="通过" and "无可用画面" in second.evidence_note
+            assert "Blu-Anime Girl" in model.ainvoke.call_args.args[0][-1].content[0]["text"]
     data=dom()
     assert permitted(URL,("https","example.invalid"))
     for url in ["https://outside.invalid","javascript:alert(1)","https://a:b@example.invalid"]:

@@ -222,8 +222,10 @@ class OpenCLIExecutor:
             if url != (args[0] if command == "open" else expected):
                 raise OpenCLIError("navigation_unconfirmed")
             return data
-        except BaseException:
-            self._stopped = True
+        except BaseException as exc:
+            if not (command=="crop" and isinstance(exc,CapabilityError)
+                    and str(exc) in ("stale_reference","stale_view","opencli_screenshot_crop_empty")):
+                self._stopped = True
             raise
 
     async def observe(self, tab, url):

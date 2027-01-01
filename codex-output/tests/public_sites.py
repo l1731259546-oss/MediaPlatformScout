@@ -117,18 +117,31 @@ def setup(root,mode):
             await start(driver,page)
     BrowserUseExecutor._start = restartable
 
+    preview_reads = 0
+    preview_retry = False
+
     async def exchange(driver,line):
+        nonlocal preview_reads,preview_retry
         request=json.loads(line)
         page=next(p for p in driver.session._context.pages if p.slot==request["target"])
         if mode=="offline-detail" and request["action"]=="inspect" and page.url.endswith(("a02.html","a05.html")):
             attempts[page.url] = attempts.get(page.url,0)+1
             if page.url.endswith("a05.html") or attempts[page.url]==1:
                 raise BrowserUseError("driver_command_timeout")
+        if mode=="offline-detail" and page.url.endswith("a01.html") and request["action"]=="crop" and not preview_retry:
+            preview_retry = True
+            raise BrowserUseError("stale_reference")
         def advance(*args,**kw):
             page.k=getattr(page,"k",0)+1
         def read(script):
+            nonlocal preview_reads
             assert script==OBSERVE
-            return observe(page)
+            view = observe(page)
+            if mode=="offline-detail" and page.url.endswith("a01.html") and request["action"]=="inspect":
+                preview_reads += 1
+                if preview_reads<=2:
+                    view["nodes"] = []  # Title and text arrive first.
+            return view
         harness=SimpleNamespace(switch_tab=lambda *a,**kw:None,current_tab=lambda:dict(targetId=page.slot),
             page_info=lambda:dict(url=page.url),js=read,scroll=advance,click_at_xy=advance,
             cdp=lambda method,**kw:dict(data=png(page)))
@@ -164,7 +177,7 @@ def run(backend,mode):
         expected={"eval","click","scroll","screenshot"} if backend=="opencli" else {"inspect","click","scroll","crop"}
         assert expected<=cmds
         errors = [r["error"] for r in ops[backend] if r["error"]]
-        assert errors == (["driver_command_timeout"]*3 if mode=="offline-detail" else [])
+        assert errors == (["stale_reference"]+["driver_command_timeout"]*3 if mode=="offline-detail" else [])
         if mode=="offline-detail":
             from dev_platformsearcher.result_bundle import export_result
             from zipfile import ZipFile

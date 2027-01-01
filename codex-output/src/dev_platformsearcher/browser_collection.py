@@ -338,11 +338,11 @@ class BrowserFeed:
             view = await self.unobstructed("detail",view)
             if isinstance(view,WaitingForUser):
                 return view
-            for _ in range(3):
-                if not view["busy"] and (view["text"] or any(n["type"]=="media" for n in view["nodes"])):
+            for delay in (.5,1,1.5,2):
+                if not view["busy"] and any(n["type"]=="media" for n in view["nodes"]):
                     break
                 self.check()
-                await asyncio.sleep(.5)
+                await asyncio.sleep(delay)
                 view = await self.unobstructed("detail",await self.driver().observe("detail",url))
                 if isinstance(view,WaitingForUser):
                     return view
@@ -371,11 +371,38 @@ class BrowserFeed:
             missing = ["部分详情引用无法确认"] if recovered else []
             for i in media_refs:
                 self.check()
-                png = await self.driver().operate("detail",view,"crop",i)
-                if isinstance(png,WaitingForUser):
-                    return png
-                if not isinstance(png,bytes) or not png.startswith(b"\x89PNG\r\n\x1a\n"):
-                    raise CapabilityError("invalid_media_capture")
+                selected_node = nodes[i]
+                screenshot_view, index = view,i
+                png = None
+                from .browser_use_executor import BrowserUseError, DetailCommunicationError
+                for attempt in range(2):
+                    self.check()
+                    try:
+                        png = await self.driver().operate("detail",screenshot_view,"crop",index)
+                    except DetailCommunicationError:
+                        raise
+                    except (CapabilityError,BrowserUseError) as exc:
+                        if str(exc) not in {"stale_reference","stale_view","opencli_screenshot_crop_empty"}:
+                            raise
+                    if isinstance(png,WaitingForUser):
+                        return png
+                    if isinstance(png,bytes) and png.startswith(b"\x89PNG\r\n\x1a\n"):
+                        break
+                    png = None
+                    if attempt==0:
+                        await asyncio.sleep(.5)
+                        self.check()
+                        screenshot_view = await self.unobstructed(
+                            "detail",await self.driver().observe("detail",url))
+                        if isinstance(screenshot_view,WaitingForUser):
+                            return screenshot_view
+                        matches = [j for j,node in enumerate(screenshot_view["nodes"]) if node==selected_node]
+                        if len(matches)!=1:
+                            break
+                        index = matches[0]
+                if png is None:
+                    missing.append("作品预览截图不可用")
+                    continue
                 video=nodes[i].get("kind")=="video"
                 if video:
                     metadata["type"]="video"
