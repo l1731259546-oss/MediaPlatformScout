@@ -23,7 +23,7 @@ class Listing:
     promoted: bool = False
     detail_promotion: bool = False
     # A browser executor owns confirmed detail entry and persistence in this mode.
-    load_detail: Callable[[str], Capture] | None = field(default=None, repr=False, compare=False)
+    load_detail: Callable[[str], Capture | None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -140,6 +140,8 @@ class Exploration:
                                               media=item.media, missing=item.missing)
                     else:
                         cap = item.load_detail(instruction)
+                        if cap is None:
+                            continue
                         if (not isinstance(cap, Capture) or cap.key != item.key
                                 or item.key not in task.visited()
                                 or cap not in self.store.captures(item.key)):

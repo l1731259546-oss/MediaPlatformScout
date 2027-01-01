@@ -21,10 +21,10 @@ URL=BASE+"page0"
 
 def setup(root,mode):
     import c11
-    from dev_platformsearcher.browser_use_executor import BrowserUseExecutor,_command
+    from dev_platformsearcher.browser_use_executor import BrowserUseError,BrowserUseExecutor,_command
     from dev_platformsearcher.opencli_executor import OpenCLIExecutor
     c11.BASE=BASE
-    c11.setup(root,mode,"A",False,benchmark=False)
+    c11.setup(root,"offline" if mode=="offline-detail" else mode,"A",False,benchmark=False)
 
     def record(endpoint,req):
         assert not endpoint.live
@@ -99,9 +99,23 @@ def setup(root,mode):
         return await dispatch(driver,args)
     OpenCLIExecutor._dispatch=bridge
 
+    attempts = {}
+    start = BrowserUseExecutor._start
+    async def restartable(driver,page):
+        if mode=="offline-detail" and len(page.context.pages)>1:
+            driver._process = SimpleNamespace(stdin=SimpleNamespace(close=lambda:None),
+                wait=lambda: c11.asyncio.sleep(0),returncode=0)
+        else:
+            await start(driver,page)
+    BrowserUseExecutor._start = restartable
+
     async def exchange(driver,line):
         request=json.loads(line)
         page=next(p for p in driver.session._context.pages if p.slot==request["target"])
+        if mode=="offline-detail" and request["action"]=="inspect" and page.url.endswith(("a02.html","a05.html")):
+            attempts[page.url] = attempts.get(page.url,0)+1
+            if page.url.endswith("a05.html") or attempts[page.url]==1:
+                raise BrowserUseError("driver_command_timeout")
         def advance(*args,**kw):
             page.k=getattr(page,"k",0)+1
         def read(script):
@@ -129,18 +143,30 @@ def run(backend,mode):
                 break
             time.sleep(.1)
         assert s["phase"]=="finished" and s["message"]=="budget", str(s.get("diagnostic",s["message"]))[:1200]
-        assert s["used"]==s["reviewed"]==s["passed"]==15
+        expected_count = 14 if mode=="offline-detail" else 15
+        assert s["used"]==15 and s["reviewed"]==s["passed"]==expected_count
         folder=root/s["task_id"]
         html=(folder/"final.html").read_text()
         assert html==(folder/"live.html").read_text()
-        assert html.count("<article>")==html.count("data:image/png;base64,")==15
-        assert all(BASE+f"a/a{i:02}.html" in html for i in range(1,16))
+        assert html.count("<article>")==html.count("data:image/png;base64,")==expected_count
+        assert all(BASE+f"a/a{i:02}.html" in html for i in range(1,16) if i!=5 or mode!="offline-detail")
         ops=json.loads((folder/"operations.json").read_text())
         assert set(ops)=={backend}
         cmds={item["command"] for item in ops[backend]}
         expected={"eval","click","scroll","screenshot"} if backend=="opencli" else {"inspect","click","scroll","crop"}
-        assert expected<=cmds and all(not r["error"] for r in ops[backend])
-        print("PASS",backend,mode,"15/15",folder,sorted(cmds),"model=0 trace=0",flush=True)
+        assert expected<=cmds
+        errors = [r["error"] for r in ops[backend] if r["error"]]
+        assert errors == (["driver_command_timeout"]*3 if mode=="offline-detail" else [])
+        if mode=="offline-detail":
+            from dev_platformsearcher.result_bundle import export_result
+            from zipfile import ZipFile
+            bundle = export_result(root/"bundles",folder,s,backend,0)
+            with ZipFile(bundle/"result.zip") as z:
+                events = [json.loads(line) for line in z.read("logs/events.jsonl").splitlines()]
+                skipped, = [e for e in events if e.get("action")=="detail_skipped"]
+                assert skipped["diagnostic_codes"]==["driver_command_timeout"]
+                assert BASE+"a/a05.html" not in html
+        print("PASS",backend,mode,f"15 visits, {expected_count} delivered",folder,sorted(cmds),"model=0 trace=0",flush=True)
     finally:
         app.close()
 
@@ -148,7 +174,7 @@ def run(backend,mode):
 if __name__=="__main__":
     if sys.argv[1:2]==["--child"]:
         mode=sys.argv[2]
-        assert mode in ("offline","browser") and sys.argv[3]=="--web-worker"
+        assert mode in ("offline","offline-detail","browser") and sys.argv[3]=="--web-worker"
         root=Path(sys.argv[sys.argv.index("--root")+1])
         sys.exit(cli.main(sys.argv[4:],local_worker=partial(cli.run_web_worker,setup=lambda:setup(root,mode))))
     os.environ.update(LANGSMITH_TRACING="false",LANGCHAIN_TRACING_V2="false")
@@ -156,7 +182,13 @@ if __name__=="__main__":
     opts=parser.add_mutually_exclusive_group(required=True)
     opts.add_argument("--browser",action="store_true")
     opts.add_argument("--offline",action="store_true")
+    opts.add_argument("--offline-detail",action="store_true")
     parser.add_argument("--backend",choices=["opencli","browser-use"])
     args=parser.parse_args()
+    if args.offline_detail:
+        if args.backend not in (None,"browser-use"):
+            parser.error("--offline-detail requires browser-use")
+        run("browser-use","offline-detail")
+        raise SystemExit(0)
     for backend in ([args.backend] if args.backend else ["browser-use","opencli"]):
         run(backend,"browser" if args.browser else "offline")

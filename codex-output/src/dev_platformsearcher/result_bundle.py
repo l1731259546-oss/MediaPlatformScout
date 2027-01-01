@@ -21,7 +21,7 @@ DIAGNOSTIC_CODES = re.compile(
     r"\b(?:http_[1-5][0-9]{2}|ERR_[A-Z_]+|document_commit|document_readiness|"
     r"navigation_tls_verification_failed|feed_stalled|pagination_cycle|"
     r"collector_no_valid_work_references|invalid_observation_reference|"
-    r"driver_(?:connect|command|shutdown)_timeout|dispatch_timeout_[a-z_]+)\b")
+    r"driver_(?:connect|command|shutdown)_timeout|dispatch_timeout_[a-z_]+|driver_disconnected|driver_pipe_closed|invalid_driver_output|IPCResponseTimeout|ConnectionResetError|BrokenPipeError|ConnectionError|TimeoutError)\b")
 
 
 ERROR_TYPE = re.compile(r"[A-Za-z_]\w{0,79}",re.ASCII)
@@ -78,9 +78,11 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                         entry.update({k:data[k] for k, allowed in (
                             ("role",{"collector","reviewer","orchestrator"}),
                             ("action",{"WAITING_FOR_USER","exploring","collecting","reviewing",
-                                       "planning","dispatching","stopped","restricted","blocked"}),
+                                       "planning","dispatching","stopped","restricted","blocked","detail_skipped"}),
                             ("decision",{"通过","不通过"}),("reason",RESULTS))
                                       if isinstance(data.get(k),str) and data[k] in allowed})
+                        if entry.get("action")=="detail_skipped":
+                            entry["diagnostic_codes"] = DIAGNOSTIC_CODES.findall(redact(data.get("reason","")))
                         events.append(entry)
         except (sqlite3.Error, ValueError):
             codes.add("event_log_unavailable")

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from time import monotonic
 
 from .browser_session import Access, AccessRestricted
+from .browser_use_executor import DetailCommunicationError
 from .workflow import WaitingForUser
 
 
@@ -94,6 +95,8 @@ class HybridExecutor:
                     notice = await self._connect()
                     if isinstance(notice, WaitingForUser):
                         return notice
+            except DetailCommunicationError:
+                raise
             except BaseException:
                 self._active = False
                 raise

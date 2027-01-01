@@ -294,6 +294,14 @@ class BrowserFeed:
         return asyncio.run_coroutine_threadsafe(self.resolve(key,url,instruction),self.loop).result()
 
     async def resolve(self,key,url,instruction):
+        from .browser_use_executor import DetailCommunicationError
+        try:
+            return await self._resolve(key,url,instruction)
+        except DetailCommunicationError as exc:
+            self.service._activity("collector","detail_skipped",reason=str(exc))
+            return None
+
+    async def _resolve(self,key,url,instruction):
         self.check()
         async def package(view):
             view = await self.unobstructed("detail",view)

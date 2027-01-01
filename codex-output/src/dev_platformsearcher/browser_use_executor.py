@@ -21,6 +21,17 @@ class BrowserUseError(RuntimeError):
     pass
 
 
+class DetailCommunicationError(BrowserUseError):
+    """A detail read could not be recovered, but the session can continue."""
+
+
+_COMMUNICATION_CODES = {
+    "driver_command_timeout", "driver_connect_timeout", "driver_disconnected",
+    "invalid_driver_output", "driver_pipe_closed", "TimeoutError", "ConnectionError",
+    "BrokenPipeError", "ConnectionResetError", "IPCResponseTimeout",
+}
+
+
 def _command(h, request):
     target = request["target"]
     h.switch_tab(target, activate=False)
@@ -155,6 +166,7 @@ class BrowserUseExecutor:
         self._lock = asyncio.Lock()
         self._process = self._tmp = None
         self._stopped = False
+        self._reconnecting = False
 
     async def __aenter__(self):
         if not self.session.cdp_endpoint or self._stopped:
@@ -186,6 +198,8 @@ class BrowserUseExecutor:
                 p.stdin.write((line+"\n").encode())
                 await p.stdin.drain()
                 raw = await p.stdout.readline()
+        except (BrokenPipeError, ConnectionResetError):
+            raise BrowserUseError("driver_pipe_closed") from None
         except TimeoutError:
             phase = "command" if line.startswith("{") else "connect"
             raise BrowserUseError(f"driver_{phase}_timeout") from None
@@ -200,7 +214,9 @@ class BrowserUseExecutor:
         return row
 
     async def _start(self, page):
-        if len(page.context.pages) != 1 or self.session.config.max_tabs < 2:
+        pages = list(page.context.pages)
+        if (page not in pages or self.session.config.max_tabs < 2
+                or (not self._reconnecting and pages != [page])):
             raise BrowserUseError("bootstrap_needs_one_free_slot")
         root = runtime.location("data")/"tmp"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -219,10 +235,40 @@ class BrowserUseExecutor:
             cwd=self._tmp.name, env=env, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=32*2**20)
         ready = await self._exchange(self.session.cdp_endpoint)
-        if ready != {"ready": True, "version":"1.0.12"} or page.context.pages != [page]:
+        if ready != {"ready": True, "version":"1.0.12"} or list(page.context.pages) != pages:
             raise BrowserUseError("bootstrap_target_mismatch")
+        self._reconnecting = False
+
+    async def _reset_transport(self):
+        # A late response must not be mistaken for the next command's reply.
+        proc, tmp = self._process, self._tmp
+        self._process = self._tmp = None
+        self._reconnecting = True
+        try:
+            if proc:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                await asyncio.wait_for(proc.wait(),10)
+        finally:
+            if tmp:
+                tmp.cleanup()
 
     async def _step(self, tab, action, expected, url=None, **fields):
+        for attempt in range(2):
+            try:
+                return await self._step_once(tab,action,expected,url,**fields)
+            except BrowserUseError as exc:
+                if tab!="detail" or action not in ("inspect","snapshot","crop") or str(exc) not in _COMMUNICATION_CODES:
+                    self._stopped = True
+                    raise
+                await self._reset_transport()
+                if attempt:
+                    raise DetailCommunicationError(str(exc)) from exc
+
+    async def _step_once(self, tab, action, expected, url=None, **fields):
         async def run(page):
             if page.url != expected:
                 raise BrowserUseError("unexpected_page")
@@ -248,7 +294,8 @@ class BrowserUseExecutor:
                     raise BrowserUseError("navigation_unconfirmed")
                 return data
         except BaseException as exc:
-            self._stopped = True
+            if not isinstance(exc,BrowserUseError):
+                self._stopped = True
             error = str(exc) if isinstance(exc, BrowserUseError) else type(exc).__name__
             raise
         finally:
