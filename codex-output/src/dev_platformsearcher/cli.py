@@ -196,42 +196,45 @@ async def serve(args, pipe, setup, *, progress=None):
         progress("创建任务数据库")
     task = TaskState.create(args.root,args.requirement,args.limit)
     calls = []
-    async with AsyncExitStack() as sessions:
-        if getattr(args,"browser_url",None):
-            if progress:
-                progress("加载浏览器组件")
-            from .browser_session import BrowserSession
-            extension = runtime.extension()
-            browser = BrowserSession(cfg.browser, expose_cdp=args.backend!="opencli",
-                extension_dir=extension if args.backend!="browser-use" else None)
-            # Keep Playwright on the service loop. Join startup before closing its stack,
-            # even when graph creation fails or the task ends before the first fetch.
-            async with asyncio.TaskGroup() as startup:
-                ready = startup.create_task(sessions.enter_async_context(browser))
+    try:
+        async with AsyncExitStack() as sessions:
+            if getattr(args,"browser_url",None):
                 if progress:
-                    # Web: keep the startup watchdog armed through browser initialization.
-                    # Let Playwright initialize before importing the agent stack in a thread.
-                    progress("启动 Chromium · "+args.backend)
-                    await ready
-                    progress(f"浏览器就绪 · {browser.proxy_status}，加载 Agent 框架")
-                    service = await asyncio.to_thread(_build_service,args,task,cfg,calls,progress)
+                    progress("加载浏览器组件")
+                from .browser_session import BrowserSession
+                extension = runtime.extension()
+                browser = BrowserSession(cfg.browser, expose_cdp=args.backend!="opencli",
+                    extension_dir=extension if args.backend!="browser-use" else None)
+                # Keep Playwright on the service loop. Join startup before closing its stack,
+                # even when graph creation fails or the task ends before the first fetch.
+                async with asyncio.TaskGroup() as startup:
+                    ready = startup.create_task(sessions.enter_async_context(browser))
+                    if progress:
+                        # Web: keep the startup watchdog armed through browser initialization.
+                        # Let Playwright initialize before importing the agent stack in a thread.
+                        progress("启动 Chromium · "+args.backend)
+                        await ready
+                        progress(f"浏览器就绪 · {browser.proxy_status}，加载 Agent 框架")
+                        service = await asyncio.to_thread(_build_service,args,task,cfg,calls,progress)
+                        progress("启动工作流")
+                    else:
+                        service = await asyncio.to_thread(_build_service,args,task,cfg,calls)
+                    service.browser, service.browser_ready = browser, ready
+                    await _run_service(args,pipe,service,cfg,None,partial(browser_pages,args))
+            else:
+                factory = getattr(args,"source_factory",None)
+                source = None if factory else feed(args.feed)
+                if progress:
+                    progress("加载 Agent 框架")
+                service = _build_service(args,task,cfg,calls,progress) if progress else _build_service(args,task,cfg,calls)
+                if progress:
                     progress("启动工作流")
-                else:
-                    service = await asyncio.to_thread(_build_service,args,task,cfg,calls)
-                service.browser, service.browser_ready = browser, ready
-                await _run_service(args,pipe,service,cfg,None,partial(browser_pages,args))
-        else:
-            factory = getattr(args,"source_factory",None)
-            source = None if factory else feed(args.feed)
-            if progress:
-                progress("加载 Agent 框架")
-            service = _build_service(args,task,cfg,calls,progress) if progress else _build_service(args,task,cfg,calls)
-            if progress:
-                progress("启动工作流")
-            await _run_service(args,pipe,service,cfg,source,factory)
-    if args.dev:
-        pipe.send(dict(kind="usage",calls=[dict(id=str(c.run_id),role=c.role,
-                       duration_ms=round(c.duration_ms,2),total_tokens=c.total_tokens) for c in calls]))
+                await _run_service(args,pipe,service,cfg,source,factory)
+    finally:
+        if args.dev or isinstance(pipe,WebStream):
+            pipe.send(dict(kind="usage",calls=[dict(id=str(c.run_id),role=c.role,
+                           duration_ms=round(c.duration_ms,2),total_tokens=c.total_tokens,
+                           input_tokens=c.input_tokens,output_tokens=c.output_tokens) for c in calls]))
 
 
 async def _run_service(args,pipe,service,cfg,source,factory):

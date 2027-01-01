@@ -198,7 +198,7 @@ class Console:
                     continue
                 row = json.loads(line)
                 with self.lock:
-                    if not self.startup_timeout or self.state["phase"] != "failed":
+                    if row.get("kind")=="usage" or not self.startup_timeout or self.state["phase"] != "failed":
                         self.apply(row)
         except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
             with self.lock:
@@ -237,6 +237,9 @@ class Console:
     def apply(self,row):
         s = self.state
         kind,d = row["kind"],row.get("data",{})
+        if kind=="usage":
+            s["model_calls"] = row.get("calls",[])
+            return
         if kind=="startup" and self.startup_timeout:
             self.startup(row["stage"])
             return
@@ -301,7 +304,7 @@ class Console:
         with self.lock:
             names = ("live.html",self.state.get("stage"),"final.html")
             reports = [n for n in names if self.task and n and (self.task.directory/n).is_file()]
-            return json.dumps(dict({k:v for k,v in self.state.items() if k!="failure_detail"},result_status=self.result_status,model_usage=usage,reports=reports,busy=self.proc is not None,
+            return json.dumps(dict({k:v for k,v in self.state.items() if k not in ("failure_detail","model_calls")},result_status=self.result_status,model_usage=usage,reports=reports,busy=self.proc is not None,
                                   backend=self.backend,hybrid_first=self.hybrid_first),
                               ensure_ascii=False).encode()
 

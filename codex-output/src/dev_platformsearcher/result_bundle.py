@@ -2,6 +2,7 @@
 import hashlib
 import html
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -12,7 +13,9 @@ import zipfile
 from contextlib import closing
 from datetime import datetime, timezone
 
-from .diagnostics import redact
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from .diagnostics import _FIELD, _HEADER, _SECRET, redact
 
 COUNTS = ("used", "limit", "pending", "reviewed", "passed", "version")
 RESULTS = {"budget", "source_exhausted", "terminated", "cancelled", "failed",
@@ -45,6 +48,72 @@ def safe_failure(data):
                        if ERROR_TYPE.fullmatch(entry.get("type",""))])
 
 
+_SENSITIVE_PARAM = re.compile(
+    r"token|signature|password|cookie|secret|credential|session[_-]?id|access[_-]?key|"
+    r"^(?:auth|authorization|api[_-]?key|key|sig|code|x-amz-.+|x-goog-.+)$",re.I)
+_PERSONAL_PATH = re.compile(r"(?i)(?:[a-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s]+|"
+                            r"/(?:home|Users)/[^/\s]+)")
+
+
+def _secrets():
+    return [value for key,value in os.environ.items() if value and _SECRET.search(key)]
+
+
+def _share_url(value):
+    try:
+        url = urlsplit(value)
+        if url.scheme not in ("http","https") or not url.hostname:
+            return ""
+        host = url.netloc.rsplit("@",1)[-1]
+        query = urlencode([(k,v) for k,v in parse_qsl(url.query,keep_blank_values=True)
+                           if not _SENSITIVE_PARAM.search(k) and not any(secret in v for secret in _secrets())])
+        fragment = "" if _SENSITIVE_PARAM.search(url.fragment) else url.fragment
+        return urlunsplit((url.scheme,host,url.path,query,fragment))
+    except ValueError:
+        return ""
+
+
+def _share_text(value):
+    text = str(value)
+    for secret in _secrets():
+        text = text.replace(secret,"[redacted]")
+    for key in ("USERPROFILE","HOME","LOCALAPPDATA","APPDATA","TEMP","TMP","TMPDIR"):
+        path = os.getenv(key)
+        if path and len(path)>3:
+            text = re.sub(re.escape(path),"[personal-path]",text,flags=re.I)
+    text = re.sub(r"""https?://[^\s<>"']+""",lambda m:_share_url(m[0]),text)
+    text = _HEADER.sub("[redacted]",text)
+    text = re.sub(
+        _FIELD.pattern+r"""(?:"[^"]*"|'[^']*'|[^\s,;&}]+)""","[redacted]",text)
+    text = re.sub(r"(?i)\b(?:bearer|basic)\s+\S+|\b(?:sk-|lsv2_|ls__|ghp_)[\w.\-]+","[redacted]",text)
+    text = re.sub(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+\b","[redacted]",text)
+    text = _PERSONAL_PATH.sub("[personal-path]",text)
+    return text
+
+
+def _usage(rows):
+    records = []
+    for row in rows:
+        if not isinstance(row,dict) or row.get("role") not in ("collector","reviewer","orchestrator"):
+            continue
+        entry = {"role":row["role"]}
+        for key in ("input_tokens","output_tokens","total_tokens"):
+            value = row.get(key)
+            entry[key] = value if type(value) is int and value>=0 else None
+        value = row.get("duration_ms")
+        entry["duration_ms"] = value if type(value) in (int,float) and 0<=value<1e12 else None
+        records.append(entry)
+    roles = {}
+    for entry in records:
+        total = roles.setdefault(entry["role"],dict(calls=0,total_tokens=0,token_known_calls=0,duration_ms=0))
+        total["calls"] += 1
+        if entry["total_tokens"] is not None:
+            total["token_known_calls"] += 1
+            total["total_tokens"] += entry["total_tokens"]
+        total["duration_ms"] += entry["duration_ms"] or 0
+    return dict(calls=len(records),by_role=roles,records=records)
+
+
 def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None):
     """Publish a unique directory. Readers must wait for ready.json."""
     run_id = uuid.uuid4().hex
@@ -60,6 +129,8 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     failure = safe_failure(state.get("failure_detail",{}))
     blocker = None
     completion = []
+    reviews = []
+    usage = _usage(state.get("model_calls",[])) if "model_calls" in state else None
     if task_dir:
         db = Path(task_dir)/"task.sqlite3"
         try:
@@ -111,6 +182,14 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                                        "validation_retry","validation_recovery"}),
                             ("decision",{"通过","不通过"}),("reason",RESULTS))
                                       if isinstance(data.get(k),str) and data[k] in allowed})
+                        if kind=="review":
+                            entry["reason"] = _share_text(data.get("reason",""))
+                            cap = conn.execute("SELECT source,metadata FROM captures WHERE id=?",
+                                               (data.get("capture_id"),)).fetchone()
+                            if cap:
+                                entry["title"] = _share_text(json.loads(cap[1]).get("title",""))
+                                entry["source"] = _share_text(_share_url(cap[0]))
+                            reviews.append(entry)
                         if entry.get("action")=="detail_skipped":
                             entry["diagnostic_codes"] = DIAGNOSTIC_CODES.findall(redact(data.get("reason","")))
                         if entry.get("action") in ("validation_retry","validation_recovery"):
@@ -132,13 +211,15 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                    created_at=datetime.now(timezone.utc).isoformat(), backend=backend,
                    phase=state["phase"], reason=reason, worker_exit=exit_code,
                    counts=counts, local_final_html=final_exists, diagnostics=sorted(codes), failure=failure, completion_reviews=completion,
-                   omissions=["原始网页截图、作品图像、完整网址及原始文本留在本机"])
+                   model_usage=usage,
+                   omissions=["原始网页截图、作品图像及模型原始输入留在本机"])
     # Build a passive HTML summary. The original report may embed private
     # images or unrecognized personal information, so never copy it wholesale.
     body = html.escape(json.dumps(summary,ensure_ascii=False,indent=2))
+    table = "".join("<li>" + html.escape(" · ".join(str(r.get(k,"")) for k in ("title","decision","reason","source"))) + "</li>" for r in reviews)
     view = ('<!doctype html><meta charset="utf-8">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">'
-            f'<title>MediaScout 测试报告</title><h1>MediaScout 测试报告</h1><pre>{body}</pre>')
+            f'<title>MediaScout 测试报告</title><h1>MediaScout 测试报告</h1><pre>{body}</pre><h2>作品审核</h2><ul>{table}</ul>')
     image = screenshot(view) if screenshot else None
     if not image:
         summary["omissions"].append("脱敏报告截图不可用")
@@ -164,6 +245,8 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                 markdown += (f"\n- 第 {entry['round']} 轮 · {entry['decision']} · "
                              f"{entry.get('reason_code',entry['stop_candidate'])}\n")
         out.writestr("summary.md",markdown)
+        if usage is not None:
+            out.writestr("logs/model_calls.json",json.dumps(usage,ensure_ascii=False,indent=2))
         out.writestr("html/final.html" if final_exists else "html/partial.html", view)
         out.writestr("logs/events.jsonl", "".join(json.dumps(e,ensure_ascii=False)+"\n" for e in events))
         out.writestr("logs/diagnostics.json", json.dumps(diagnostic,ensure_ascii=False,indent=2))

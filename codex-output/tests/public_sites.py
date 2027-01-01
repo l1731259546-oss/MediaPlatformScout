@@ -168,8 +168,18 @@ def run(backend,mode):
         if mode=="offline-detail":
             from dev_platformsearcher.result_bundle import export_result
             from zipfile import ZipFile
-            bundle = export_result(root/"bundles",folder,s,backend,0)
+            # Usage arrives from the real Web worker's mocked model callbacks.
+            assert app.state["model_calls"] and all(c["duration_ms"]>=0 for c in app.state["model_calls"])
+            usage_rows = [dict(call,prompt="Cookie: fake-cookie-raw",api_key="fake-key-raw")
+                          for call in app.state["model_calls"]]
+            bundle = export_result(root/"bundles",folder,dict(s,model_calls=usage_rows),backend,0)
             with ZipFile(bundle/"result.zip") as z:
+                usage = json.loads(z.read("logs/model_calls.json"))
+                assert usage["calls"]==len(usage_rows)==len(usage["records"])
+                assert set(usage["by_role"])=={"collector","reviewer","orchestrator"}
+                assert any(row["total_tokens"] is not None for row in usage["records"])
+                assert not any(b"fake-cookie-raw" in z.read(name) or b"fake-key-raw" in z.read(name)
+                               for name in z.namelist())
                 events = [json.loads(line) for line in z.read("logs/events.jsonl").splitlines()]
                 for action in ("validation_retry","validation_recovery"):
                     assert any(e.get("action")==action and

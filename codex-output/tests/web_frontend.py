@@ -125,7 +125,7 @@ def run():
     feed = root/"feed.json"
     def item(i,color):
         return dict(id=str(i),title=color+"茶杯",platform="Pinterest",
-                    source=f"https://example.invalid/{i}")
+                    source=f"https://example.invalid/{i}?view=detail&token=synthetic-private")
     feed.write_text(json.dumps([[item(1,"蓝色")],{"wait":"人工验证"},
                                 [item(2,"红色")],{"wait":"再次确认"}]))
     if DEMO:
@@ -301,8 +301,11 @@ def run():
             manifest = json.loads(package.read("manifest.json"))
             assert manifest["task_id"]==task and manifest["local_final_html"]
             assert manifest["counts"]["used"]==2 and manifest["reason"]=="terminated"
-            assert "红色茶杯" not in package.read("html/final.html").decode()
-            assert b"example.invalid" not in package.read("logs/events.jsonl")
+            assert "红色茶杯" in package.read("html/final.html").decode()
+            events = [json.loads(line) for line in package.read("logs/events.jsonl").splitlines()]
+            assert any(e.get("title")=="红色茶杯" and e.get("reason")
+                       and e.get("source")=="https://example.invalid/2?view=detail" for e in events)
+            assert all(b"synthetic-private" not in package.read(name) for name in package.namelist())
             assert all("sqlite" not in name for name in package.namelist())
         assert done["message"]=="terminated" and "final.html" in done["reports"]
         final=request(base+"final.html").decode()
