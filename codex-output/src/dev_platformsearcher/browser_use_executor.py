@@ -117,7 +117,7 @@ if __name__ == "__main__":
 
 from . import runtime
 from .browser_operations import OBSERVE, CapabilityError, button, observation
-from .browser_session import BrowserSession, WaitingForUser
+from .browser_session import BrowserSession, NavigationTimeout, WaitingForUser
 from .task_state import BudgetExhausted, WorkKey
 from .work_store import WorkStore
 
@@ -357,6 +357,15 @@ class BrowserUseExecutor:
         async with self._lock:
             return await self._read("feed", url)
 
+    async def recover_source_failure(self, exc):
+        if not (isinstance(exc,BrowserUseError) and str(exc) in _COMMUNICATION_CODES):
+            return False
+        if not self.session.cdp_endpoint:
+            return False
+        await self._reset_transport()
+        self._stopped = False
+        return True
+
     async def detail(self, key: WorkKey, url: str, package):
         async with self._lock:
             if key.platform != self.platform:
@@ -368,7 +377,20 @@ class BrowserUseExecutor:
                 raise BrowserUseError("previous_entry_incomplete")
             if not self.store.task.progress().remaining:
                 raise BudgetExhausted("浏览额度已耗尽")
-            view = await self._read("detail", url, key)
+            try:
+                view = await self._read("detail", url, key)
+            except DetailCommunicationError:
+                raise
+            except NavigationTimeout as exc:
+                raise DetailCommunicationError(exc.code) from exc
+            except BrowserUseError as exc:
+                code = str(exc)
+                if code in _COMMUNICATION_CODES:
+                    await self._reset_transport()
+                    self._stopped = False
+                elif not (code=="navigation_http_None" or re.fullmatch(r"navigation_http_(?:404|410|5[0-9]{2})",code)):
+                    raise
+                raise DetailCommunicationError(code) from exc
             if isinstance(view, WaitingForUser):
                 return view
             if not self.session_navigation and not view.get("snapshot"):

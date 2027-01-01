@@ -19,7 +19,7 @@ RESULTS = {"budget", "source_exhausted", "terminated", "cancelled", "failed",
            "navigation_blocked", "access_restricted", "model_limit"}
 DIAGNOSTIC_CODES = re.compile(
     r"\b(?:http_[1-5][0-9]{2}|ERR_[A-Z_]+|document_commit|document_readiness|"
-    r"navigation_tls_verification_failed|feed_stalled|pagination_cycle|"
+    r"navigation_tls_verification_failed|navigation_http_(?:None|[1-5][0-9]{2})|feed_stalled|pagination_cycle|"
     r"collector_no_valid_work_references|invalid_observation_reference|"
     r"driver_(?:connect|command|shutdown)_timeout|dispatch_timeout_[a-z_]+|driver_disconnected|driver_pipe_closed|invalid_driver_output|IPCResponseTimeout|ConnectionResetError|BrokenPipeError|ConnectionError|TimeoutError)\b")
 
@@ -96,7 +96,8 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                                          if k in ("bottom","busy","next_link","load_more","probe_rounds","page_changed")
                                          and type(v) in (bool,int)})
                         if data.get("reason") in ("review_round_limit","review_interrupted",
-                                                  "hard_stop_during_review","unrecoverable_workflow_error"):
+                                                  "hard_stop_during_review","unrecoverable_workflow_error",
+                                                  "recoverable_failure_continue"):
                             entry["reason_code"] = data["reason"]
                         completion.append(entry)
                         events.append(dict(seq=seq,time_ns=ns,kind=kind,**entry))

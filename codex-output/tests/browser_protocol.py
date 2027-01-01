@@ -52,6 +52,20 @@ console.log(JSON.stringify(data));
 
 
 async def run():
+    from dev_platformsearcher.browser_use_executor import BrowserUseExecutor, DetailCommunicationError
+    from dev_platformsearcher.task_state import WorkKey
+    store = SimpleNamespace(captures=lambda key:[],save=Mock(return_value="saved"),
+        task=SimpleNamespace(visited=lambda:[],progress=lambda:SimpleNamespace(remaining=15)))
+    executor = BrowserUseExecutor(SimpleNamespace(),store,platform="example.invalid",landing=URL)
+    executor._read = AsyncMock(side_effect=[BrowserUseError("navigation_http_503"),{"snapshot":"ok"}])
+    try:
+        await executor.detail(WorkKey("example.invalid","1"),URL,lambda _: {})
+    except DetailCommunicationError as exc:
+        assert str(exc)=="navigation_http_503"
+    else:
+        raise AssertionError("item failure was not classified")
+    store.save.assert_not_called()
+    assert await executor.detail(WorkKey("example.invalid","2"),URL,lambda _: {})=="saved"
     data=dom()
     assert permitted(URL,("https","example.invalid"))
     for url in ["https://outside.invalid","javascript:alert(1)","https://a:b@example.invalid"]:

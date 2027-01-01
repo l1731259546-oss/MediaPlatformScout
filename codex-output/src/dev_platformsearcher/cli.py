@@ -107,6 +107,16 @@ async def browser_pages(args, service, cfg):
             source.failures = 0
             source.stall_started = None
 
+        async def recover_failure(exc):
+            driver = drivers[executor.owner] if hybrid else executor
+            recover = getattr(driver,"recover_source_failure",None)
+            # A hybrid failure may have invalidated the handoff state.
+            if hybrid or recover is None or not await recover(exc):
+                return False
+            restart()
+            return True
+
+        fetch.recover_failure = recover_failure
         fetch.restart = restart
         try:
             yield fetch

@@ -242,7 +242,7 @@ class Intervention(Workflow):
                     model_calls=getattr(self,"model_call_count",lambda:None)(),
                     elapsed_seconds=round(time.monotonic()-self._completion_started,2))
 
-    async def _review_completion(self, reason, *, allow_continue=True):
+    async def _review_completion(self, reason, *, allow_continue=True, require_continue=False):
         if self._completion_rounds>=3:
             self._emit("completion_review",round=self._completion_rounds,decision="finish",
                        reason="review_round_limit",stop_candidate=reason)
@@ -255,6 +255,7 @@ class Intervention(Workflow):
                   '继续或重规划用 {"decision":"continue","reason":"理由","instruction":"指令","direction":"方向"}，'
                   '重规划时 decision 为 replan。continue 保持原方向；replan 调整现有入口内的搜索方向。\n'
                   + ("本轮出现不可恢复错误，只可完结。\n" if not allow_continue else "")
+                  + ("通信已恢复且尚有浏览额度，请继续或重规划。\n" if require_continue else "")
                   +json.dumps(summary,ensure_ascii=False))
         async def decide():
             async with asyncio.timeout(35):
@@ -287,6 +288,10 @@ class Intervention(Workflow):
         from .quota import denied, exhausted
         if self._terminated or denied.is_set() or exhausted.is_set() or not self.task.progress().remaining:
             decision, why = "finish","hard_stop_during_review"
+        if (require_continue and decision=="finish" and why!="hard_stop_during_review"
+                and not self._pending_change):
+            decision, why = "continue","recoverable_failure_continue"
+            order = dict(decision=decision,instruction="继续检查原入口，跳过已处理作品",direction="原方向")
         if not allow_continue and decision!="finish":
             decision, why = "finish","unrecoverable_workflow_error"
         self._emit("completion_review",round=self._completion_rounds,decision=decision,
@@ -320,7 +325,12 @@ class Intervention(Workflow):
                     if denied.is_set() or model_limit.is_set() or reason=="access_restricted":
                         break
                     if self._phase_error is not None:
-                        await self._review_completion(reason,allow_continue=False)
+                        recover = getattr(source,"recover_failure",None)
+                        recoverable = bool(self._completion_rounds<3 and self.task.progress().remaining
+                                           and recover and await recover(self._phase_error))
+                        if await self._review_completion(reason,allow_continue=recoverable,
+                                                         require_continue=recoverable):
+                            continue
                         if self._terminated or denied.is_set() or model_limit.is_set():
                             reason = "terminated"
                             break

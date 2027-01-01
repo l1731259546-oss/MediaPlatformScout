@@ -33,13 +33,18 @@ async def scenario(root, stops, decisions, expected, audited, used=6, hard=None)
         service._activity("orchestrator","draining")
         service._activity("reviewer","stopped")
         service.completion_evidence = dict(bottom=True,busy=False,probe_rounds=2)
-        return next(reasons)
+        stop = next(reasons)
+        if isinstance(stop,Exception):
+            service._phase_error = stop
+            return "failed"
+        return stop
 
     service._phase = phase
     async def source(direction):
         raise AssertionError("unexpected real source")
     restarts = []
     source.restart = lambda: restarts.append(True)
+    source.recover_failure = AsyncMock(return_value=True)
     if hard=="user":
         service._terminated = True
     if hard=="model":
@@ -76,6 +81,11 @@ async def main(root):
     await scenario(root,["source_exhausted"],[],"terminated",[],hard="user")
     await scenario(root,["source_exhausted"],[],"model_limit",[],hard="model")
     await scenario(root,["navigation_blocked"],[{"decision":"other"}],"navigation_blocked",["finish"])
+    from dev_platformsearcher.browser_use_executor import BrowserUseError
+    events, orders = await scenario(root,[BrowserUseError("driver_command_timeout"),"source_exhausted"],
+                                   [finish,finish],"source_exhausted",["continue","finish"])
+    assert orders[1]["decision"]=="continue"
+    assert any(e.data.get("reason")=="recoverable_failure_continue" for e in events)
     print("PASS completion review after drain, continue/replan, three-round bound, hard stops")
 
 
