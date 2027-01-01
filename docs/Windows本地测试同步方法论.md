@@ -105,3 +105,6 @@ result.zip
 ## 8. 实测记录
 
 - 2027-01-01 首轮：Sketchfab FBX，上限 15，Browser Use。结果 failed，浏览 0/15，Collector 探索约 75 秒失败，包内无诊断。同步路径全程走通：本地取包 → 云盘 `Windows本地测试result包/result-69922167.zip` → 读包 → Codex 修诊断丢失 → 推送 → 下一轮命令。
+## 结果包本地位置
+
+运行完 result.zip 放项目内 `interaction/result-inbox/<run-id>/`，与项目统一管理，不放 `C:\Users\Admin1\ForBotWorkSpace`。启动命令 `--result-inbox ".\interaction\result-inbox"`。
