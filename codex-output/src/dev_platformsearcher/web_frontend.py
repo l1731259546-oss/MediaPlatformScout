@@ -60,6 +60,9 @@ class Console:
     def __init__(self, root, source, prefix=CLI, *, backend="opencli", hybrid_first="opencli"):
         self.root = root.resolve()
         self.result_inbox = None
+        self.result_spool = None
+        self.result_status = ""
+        self.prefill_limit = 3
         self.notice = "开始后会按本机配置调用模型。请只使用已授权内容。"
         self.prefill = ""
         self.metered = False
@@ -212,10 +215,16 @@ class Console:
                 task_dir = self.task.directory if self.task else None
             try:
                 if self.result_inbox is not None:
-                    from .result_bundle import export_result, report_screenshot
-                    folder = export_result(self.result_inbox,task_dir,bundle_state,self.backend,code,
+                    from .result_bundle import export_result, publish_result, report_screenshot
+                    folder = export_result(self.result_spool or self.result_inbox,task_dir,bundle_state,self.backend,code,
                                            screenshot=report_screenshot)
-                    print(f"[MediaScout] 回传包：{folder}",flush=True)
+                    try:
+                        publish_result(folder,self.result_inbox)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self.result_status = f"待发送 · {folder}"
+                    else:
+                        self.result_status = f"已写入交接目录 · {folder.name}"
+                    print(f"[MediaScout] {self.result_status} · 本地包 {folder}",flush=True)
             except Exception as exc:
                 print(f"[MediaScout] 回传包生成失败：{type(exc).__name__}",file=sys.stderr,flush=True)
             finally:
@@ -289,7 +298,7 @@ class Console:
         with self.lock:
             names = ("live.html",self.state.get("stage"),"final.html")
             reports = [n for n in names if self.task and n and (self.task.directory/n).is_file()]
-            return json.dumps(dict(self.state,model_usage=usage,reports=reports,busy=self.proc is not None,
+            return json.dumps(dict(self.state,result_status=self.result_status,model_usage=usage,reports=reports,busy=self.proc is not None,
                                   backend=self.backend,hybrid_first=self.hybrid_first),
                               ensure_ascii=False).encode()
 
@@ -364,9 +373,10 @@ class Handler(BaseHTTPRequestHandler):
                 f'<input id="target" type="url" required maxlength="4096" value="{escape(app.target)}" '
                 'placeholder="https://…  粘贴已授权的搜索结果或作品列表页地址" autocomplete="off" spellcheck="false">'
                 '<small>请使用完整的 HTTP 或 HTTPS 地址。采集需求不会自动生成网址。</small>')
-            body = (PAGE.replace("__TOKEN__",app.token).replace("__HISTORY__","".join(links))
-                    .replace("__PREFILL__",escape(app.prefill)).replace("__NOTICE__",escape(app.notice))
-                    .replace("__TARGET__",field))
+            fields = dict(TOKEN=app.token,HISTORY="".join(links),PREFILL=escape(app.prefill),
+                          NOTICE=escape(app.notice),TARGET=field,LIMIT=str(app.prefill_limit))
+            body = re.sub(r"__(TOKEN|HISTORY|PREFILL|NOTICE|TARGET|LIMIT)__",
+                          lambda match: fields[match[1]],PAGE)
             return self.reply(200,body.encode(),"text/html; charset=utf-8")
         prior = re.fullmatch(r"/history/([a-f0-9]{32})",self.path)
         if prior:
@@ -443,7 +453,18 @@ def main(argv=None, *, packaged=False):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--browser-url",help="预填目标列表页地址，可在页面修改")
     source.add_argument("--feed",type=Path)
+    source.add_argument("--preset-target",help="预填目标地址，需手动开始")
+    parser.add_argument("--preset-requirement")
+    parser.add_argument("--preset-limit",type=int,default=3)
     args = parser.parse_args(argv)
+    if not 1<=args.preset_limit<=2147483647:
+        parser.error("预填浏览上限应为 1–2147483647")
+    prefill = ""
+    if args.preset_requirement is not None:
+        try:
+            prefill = requirement({"requirement":args.preset_requirement})
+        except ValueError:
+            parser.error("预填需求应为非空文本且不超过 4000 字符")
     if not 1<=args.port<=65535:
         parser.error("端口应为 1–65535")
     if args.hybrid_first and args.backend!="hybrid":
@@ -456,13 +477,25 @@ def main(argv=None, *, packaged=False):
         options = ["--feed",str(args.feed.resolve())]
     else:
         try:
-            options = ["--browser-url",target_url(args.browser_url) if args.browser_url else ""]
+            options = ["--browser-url",target_url(args.preset_target if args.preset_target is not None else args.browser_url)
+                       if args.preset_target is not None or args.browser_url else ""]
         except TargetError as exc:
             parser.error(str(exc))
     if args.platform:
         options.extend(["--platform",args.platform])
     app = Console(args.root,options,backend=args.backend,hybrid_first=args.hybrid_first or "opencli")
-    app.result_inbox = args.result_inbox.resolve() if args.result_inbox else None
+    app.prefill, app.prefill_limit = prefill,args.preset_limit
+    if args.result_inbox:
+        import hashlib
+        from .result_bundle import retry_pending
+        app.result_inbox = args.result_inbox.resolve()
+        key = hashlib.sha256(os.path.normcase(str(app.result_inbox)).encode("utf-8")).hexdigest()
+        app.result_spool = runtime.location("data")/"result-outbox"/key
+        sent,pending = retry_pending(app.result_spool,app.result_inbox)
+        if sent or pending:
+            app.result_status = f"交接目录已就绪 {sent} 份，待发送 {pending} 份"
+            if pending:
+                app.result_status += f" · {app.result_spool}"
     if packaged:
         from .launcher import preflight
         from .quota import Budget
@@ -504,10 +537,10 @@ article p{margin:8px 0}article small{display:block}.no{background:#fcebe6;color:
 __TARGET__
 <label for="req">采集需求</label>
 <textarea required id="req" rows="3" maxlength="4000" placeholder="想收集什么作品？描述筛选条件和希望保留的内容。">__PREFILL__</textarea>
-<div class="row"><label>浏览上限 <input id="limit" required type="number" min="1" max="2147483647" value="3"></label>
+<div class="row"><label>浏览上限 <input id="limit" required type="number" min="1" max="2147483647" value="__LIMIT__"></label>
 <button class="primary" id="start" disabled>开始采集</button></div>
 </form>
-<p id="source"></p><strong id="usage" aria-live="polite"></strong><small>__NOTICE__</small>
+<p id="result-status" aria-live="polite"></p><p id="source"></p><strong id="usage" aria-live="polite"></strong><small>__NOTICE__</small>
 <details><summary>历史交付（刷新后更新）</summary>__HISTORY__</details>
 <div id="controls" hidden>
 <p id="current"></p><div class="row">
@@ -535,6 +568,7 @@ function link(url,text){
  const a=el('a',text);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a
 }
 function render(s){
+ $('result-status').textContent=s.result_status||'';
  const usage=s.model_usage;
  $('usage').textContent=usage?'模型请求已用 '+(usage.used??'读取失败')+'/'+(usage.limit??'不限')+' · ':'';
  const running=s.phase==='running',base='/task/'+s.task_id+'/';

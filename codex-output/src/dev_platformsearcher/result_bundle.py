@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import shutil
+from tempfile import NamedTemporaryFile
 import uuid
 import zipfile
 from contextlib import closing
@@ -87,6 +89,61 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     pending.write_text(json.dumps(marker),encoding="utf-8")
     pending.replace(folder/"ready.json")
     return folder
+
+
+def _copy_atomic(source, destination):
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=destination.parent,delete=False) as stream:
+            tmp = Path(stream.name)
+            with source.open("rb") as content:
+                shutil.copyfileobj(content,stream)
+        tmp.replace(destination)
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
+
+
+def _matches(archive, marker):
+    if archive.is_symlink() or archive.stat().st_size != marker["size"]:
+        return False
+    with archive.open("rb") as stream:
+        return hashlib.file_digest(stream,"sha256").hexdigest() == marker["sha256"]
+
+
+def publish_result(folder, inbox):
+    """Copy a completed local package to its configured inbox, ready marker last."""
+    marker_path = folder/"ready.json"
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    if (not re.fullmatch(r"[a-f0-9]{32}",folder.name) or marker.get("run_id") != folder.name
+            or marker.get("schema") != 1 or marker.get("file") != "result.zip"):
+        raise ValueError("invalid result marker")
+    archive = folder/"result.zip"
+    if not _matches(archive,marker):
+        raise ValueError("invalid local archive")
+    dest = inbox/folder.name
+    if dest.resolve() == folder.resolve():
+        return
+    dest.mkdir(parents=True,exist_ok=True)
+    ready = dest/"ready.json"
+    if ready.exists():
+        if ready.read_bytes() != marker_path.read_bytes() or not _matches(dest/"result.zip",marker):
+            raise ValueError("conflicting inbox package")
+        return
+    _copy_atomic(archive,dest/"result.zip")
+    _copy_atomic(marker_path,ready)
+
+
+def retry_pending(spool, inbox):
+    sent = pending = 0
+    for ready in sorted(spool.glob("*/ready.json")):
+        try:
+            publish_result(ready.parent,inbox)
+        except (OSError, ValueError, KeyError, TypeError):
+            pending += 1
+        else:
+            sent += 1
+    return sent,pending
 
 
 def report_screenshot(view):

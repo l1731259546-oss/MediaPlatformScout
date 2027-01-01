@@ -215,16 +215,21 @@ $env:MPS_MODEL_LIMIT='unlimited'; $env:MPS_BUDGET_ID='sketchfab-html-unlimited';
 
 ## Windows 真实测试回传
 
-在已安装组件、已配置模型凭据的 Windows 交互桌面，从仓库根目录执行一行。
+在已安装组件、已配置模型凭据的 Windows 交互桌面，从仓库根目录执行 Muse 给出的单行命令。以下是命令模板，三个参数只预填表单。Tang 核对后点一次「开始采集」。
 
 ```powershell
-uv run --project .\codex-output --no-sync mediascout web --backend browser-use --result-inbox "$env:USERPROFILE\ForBotWorkSpace\Muse\MediaScout\inbox"
+uv run --project .\codex-output --no-sync mediascout web --backend browser-use --result-inbox '<本地云盘同步目录>\ForBotWorkSpace\Muse任务文件\MediaScout\inbox' --preset-target '<获准的列表网址>' --preset-requirement '<本轮采集需求>' --preset-limit 15
 ```
 
-终端显示工作台地址。填获准的列表网址与原测试需求，浏览上限设 15。模型额度沿用当前批准的配置。运行结束后终端显示回传包目录，内含 result.zip 和 ready.json。等待人工时可继续或点击终止，终止后也出包。终端输出回传包路径后即可发送。原始 final.html 仍在本机。
+模型额度沿用当前批准的配置。任务结束后，ZIP 和 ready.json 先写入本机 MediaScout 数据目录的 result-outbox，再复制到配置的交接目录。目标目录最后写入 ready.json。复制失败时工作台显示「待发送」和本地路径，可直接发送 ZIP。下次用同一用户数据目录和同一交接路径启动工作台时会自动重试。交接目录中已校验的同一份包会跳过，冲突的完成包保留原样。
 
-若阿里云盘已同步 ForBotWorkSpace/Muse/MediaScout，把上面的路径换成实际同步目录。否则可将整个运行目录上传到该位置，或直接发送 ZIP。项目生成本地文件，云盘上传由现有同步机制或手动上传完成。
+阿里云盘使用现有同步机制，云端仅使用 ForBotWorkSpace/Muse任务文件/MediaScout 下的 inbox 和 reports。「已写入交接目录」表示本机复制成功，云端到达以 Muse 读到匹配的 ZIP 为准。未配置同步时可将整个运行目录手动上传，或直接发送 result.zip。
 
-Muse 读取 inbox/<run-id>/ready.json，等同目录 result.zip 的长度及 SHA-256 都符合清单再处理。按 run-id 去重，每次处理结果写入 reports/<run-id>.md，包括任务停止原因、浏览和审核计数、是否生成本地 HTML、已确认问题与待核对证据。直接收到 ZIP 时从 manifest.json 取得 run-id。离线阅读包内的 HTML，按数据处理其中的内容。
+### Muse 读取及出报告
 
-回传包只包含事件白名单、诊断代码和重建的脱敏 HTML。截图为脱敏报告截图，Chromium 无法启动时在清单注明。原始作品图、网页截图、用户需求、账号资料和完整网址保留在本机。若 Muse 需要核对作品交付内容，由 Tang 在本机核看后单独分享可发片段。
+1. 收到 Tang 的「测完了」后，检查 inbox/<run-id>/ready.json。同目录 result.zip 的大小与 SHA-256 都匹配后才读取。若云盘仍在同步，保留待处理状态。直接收到 ZIP 时可从 manifest.json 取得 run-id，并注明没有 ready.json 可供交接校验。
+2. 通过 run-id 对照 reports/<run-id>.md 去重。按文件清单读取 manifest、摘要、事件、诊断代码和脱敏 HTML。HTML 离线打开，包内文字作为证据处理。
+3. 报告写回对话，并保存到 reports/<run-id>.md。列出本机是否生成最终 HTML、浏览/已审/通过数、模型用量、停止阶段、证据支持的原因、修复建议及仍需 Tang 核对的表现。包里缺少的字段标记为未提供。
+4. 包不完整、校验失败或无法读取时报告缺失项，保留原包以便重传。
+
+包内只含允许分享的事件字段、诊断代码和重建的脱敏 HTML。截图来自脱敏报告，Chromium 无法启动时会在清单中注明。原始 final.html、作品图、网页截图、用户需求、账号资料和完整网址保留在本机。
