@@ -179,7 +179,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                             ("role",{"collector","reviewer","orchestrator"}),
                             ("action",{"WAITING_FOR_USER","exploring","collecting","reviewing",
                                        "planning","dispatching","stopped","restricted","blocked","detail_skipped",
-                                       "validation_retry","validation_recovery"}),
+                                       "validation_retry","validation_recovery","preview_backfill","preview_missing","preview_backfill_failed","preview_capture_retry"}),
                             ("decision",{"通过","不通过"}),("reason",RESULTS))
                                       if isinstance(data.get(k),str) and data[k] in allowed})
                         if kind=="review":
@@ -197,7 +197,24 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                             if isinstance(code,str) and COLLECTOR_CODE.fullmatch(code):
                                 entry["diagnostic_codes"] = [code]
                                 codes.add(code)
+                        if entry.get("action")=="preview_missing":
+                            code = data.get("diagnostic_code")
+                            if code in ("preview_capture_failed","preview_not_selected","preview_not_observed"):
+                                entry["diagnostic_codes"] = [code]
+                                codes.add(code)
+                            entry["preview_evidence"] = {k:v for k,v in data.get("preview_evidence",{}).items()
+                                if k in ("total","unready","not_visible","below_viewport","limited") and type(v) is int}
+                        if entry.get("action")=="preview_capture_retry":
+                            entry["diagnostic_codes"] = ["blank_preview"]
                         events.append(entry)
+                    if kind=="preview_decision":
+                        events.append(dict(kind=kind,seq=seq,time_ns=ns,**{
+                            k:_share_text(data[k]) if isinstance(data[k],str) else data[k]
+                            for k in ("capture_id","review_version","preview_state","proposed","effective","drift")
+                            if k in data}))
+                    if kind in ("preview_requested","preview_backfill"):
+                        events.append({k:v for k,v in dict(kind=kind,seq=seq,time_ns=ns,
+                            capture_id=data.get("capture_id"),outcome=data.get("outcome")).items() if v is not None})
         except (sqlite3.Error, ValueError):
             codes.add("event_log_unavailable")
     codes.update(DIAGNOSTIC_CODES.findall(redact(state.get("diagnostic",""))))

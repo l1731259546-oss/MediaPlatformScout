@@ -10,7 +10,7 @@ from .deduplication import deduplicate
 from .task_planning import ResponseError, response_object
 from .diagnostics import redact
 from .task_state import BudgetExhausted, WorkKey
-from .workflow import Event, PageSource, WaitingForUser, Workflow, error_detail
+from .workflow import Event, PageSource, PreviewRequest, WaitingForUser, Workflow, error_detail
 
 
 @dataclass(frozen=True)
@@ -37,12 +37,12 @@ class _StoredEvidence:
         self.delegate = recovery
         self.required = ()
 
-    async def review(self, cap, version, *, trace_id):
+    async def review(self, cap, version, *, trace_id, **preview):
         gaps = tuple(f"未取得 {name}" for name in self.required
                      if cap.metadata.get(name) is None and not any(m.kind == name for m in cap.media))
         if gaps:
             cap = replace(cap, missing=tuple(dict.fromkeys(cap.missing + gaps)))
-        return await self.delegate.review(cap, version, trace_id=trace_id)
+        return await self.delegate.review(cap, version, trace_id=trace_id, **preview)
 
 
 class Intervention(Workflow):
@@ -61,6 +61,8 @@ class Intervention(Workflow):
         self._completion_order = None
         self._completion_owner = None
         self._completion_guidance = ""
+        self._preview_attempted = set()
+        self._preview_candidates = set()
 
     def query(self) -> dict:
         progress = self.task.progress()
@@ -180,8 +182,48 @@ class Intervention(Workflow):
                     await asyncio.sleep(0)
         return owner
 
+    async def _drain_preview_requests(self):
+        requests = [entry for entry in self._feedback if isinstance(entry,PreviewRequest)]
+        self._feedback = type(self._feedback)(entry for entry in self._feedback
+                                             if not isinstance(entry,PreviewRequest))
+        for index,item in enumerate(requests):
+            if self.stopping or item.version != self.task.progress().requirement.version:
+                break
+            cap = item.capture
+            self._activity("collector","preview_backfill",capture_id=cap.id)
+            from .browser_session import AccessRestricted, NavigationTimeout, NavigationTLSFailure
+            from .browser_operations import CapabilityError
+            from .browser_use_executor import BrowserUseError
+            try:
+                updated = await self._preview_backfill(cap)
+            except InterruptedError:
+                if not self.stopping:
+                    raise
+                break
+            except AccessRestricted as exc:
+                self._activity("collector","restricted",diagnostic_code=exc.code,http_status=exc.http_status)
+                updated = None
+                self._preview_backfill = None
+            except (NavigationTimeout, NavigationTLSFailure, CapabilityError, BrowserUseError) as exc:
+                self._activity("collector","preview_backfill_failed",reason=str(exc))
+                updated = None
+            if self.stopping:
+                break
+            self._emit("preview_backfill",capture_id=cap.id,
+                       outcome="recovered" if updated else "still_missing")
+            cap = updated or cap
+            self._queue.put_nowait((item.owner,cap.key,cap.id,"recovered" if updated else "still_missing"))
+            if self._preview_backfill is None:
+                # Finish only with stored evidence after a hard access stop.
+                for rest in requests[index+1:]:
+                    self._queue.put_nowait((rest.owner,rest.capture.key,rest.capture.id,"still_missing"))
+                return "access_restricted"
+        return None
+
     async def _phase(self, source):
         self._phase_error = None
+        self._preview_backfill = getattr(source,"backfill",None)
+        self._preview_candidates.clear()
         self.completion_evidence = {}
         async def fetch(direction):
             if not self._blocked:
@@ -213,6 +255,18 @@ class Intervention(Workflow):
             self._activity("orchestrator","draining")
             with self._span("workflow.wait_reviews"):
                 await consumer
+        from .quota import denied, exhausted
+        if not self.stopping and self._preview_backfill and not (denied.is_set() or exhausted.is_set()):
+            if reason=="access_restricted":
+                for entry in self._feedback:
+                    if isinstance(entry,PreviewRequest):
+                        self._queue.put_nowait((entry.owner,entry.capture.key,entry.capture.id,"still_missing"))
+                self._feedback.clear()
+            else:
+                reason = await self._drain_preview_requests() or reason
+            if not self._queue.empty() and not self.stopping:
+                self._queue.put_nowait(None)
+                await self._review()
         return reason
 
     def _completion_summary(self, reason):

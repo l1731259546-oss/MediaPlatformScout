@@ -4,7 +4,7 @@ import json
 from functools import partial
 from urllib.parse import urlsplit
 
-from .browser_operations import CapabilityError, button
+from .browser_operations import CapabilityError, blank_preview, button
 from .browser_session import WaitingForUser
 from .collection import BrowserBatch, Listing
 from .task_planning import ResponseError, response_object
@@ -332,17 +332,30 @@ class BrowserFeed:
             self.service._activity("collector","detail_skipped",reason=str(exc))
             return None
 
-    async def _resolve(self,key,url,instruction):
+    async def backfill(self, cap):
+        instruction = "当前需求："+self.service.task.progress().requirement.text
+        return await self._resolve(cap.key,cap.source,instruction,backfill=cap)
+
+    async def _resolve(self,key,url,instruction,*,backfill=None):
         self.check()
         async def package(view):
             view = await self.unobstructed("detail",view)
             if isinstance(view,WaitingForUser):
                 return view
+            scrolled = False
             for delay in (.5,1,1.5,2):
-                if not view["busy"] and any(n["type"]=="media" for n in view["nodes"]):
+                ready = not view["busy"] and not view["modal"] and not view.get("loginOnly")
+                if ready and any(n["type"]=="media" for n in view["nodes"]):
                     break
                 self.check()
+                if (ready and not scrolled and not view["bottom"] and
+                        (backfill is not None or view.get("previewEvidence",{}).get("below_viewport",0)>0)):
+                    moved = await self.driver().operate("detail",view,"scroll")
+                    if isinstance(moved,WaitingForUser):
+                        return moved
+                    scrolled = True
                 await asyncio.sleep(delay)
+                self.check()
                 view = await self.unobstructed("detail",await self.driver().observe("detail",url))
                 if isinstance(view,WaitingForUser):
                     return view
@@ -387,7 +400,10 @@ class BrowserFeed:
                     if isinstance(png,WaitingForUser):
                         return png
                     if isinstance(png,bytes) and png.startswith(b"\x89PNG\r\n\x1a\n"):
-                        break
+                        if not blank_preview(png):
+                            break
+                        self.service._activity("collector","preview_capture_retry",
+                            diagnostic_code="blank_preview",attempt=attempt+1)
                     png = None
                     if attempt==0:
                         await asyncio.sleep(.5)
@@ -411,7 +427,27 @@ class BrowserFeed:
             metadata["media_source"]="visible_preview" if media else "unavailable"
             if not media:
                 missing.append("无可确认的作品预览")
+                evidence = view.get("previewEvidence",{})
+                self.service._activity("collector","preview_missing",
+                    diagnostic_code=("preview_capture_failed" if media_refs else
+                                     "preview_not_selected" if ids else "preview_not_observed"),
+                    preview_evidence={k:v for k,v in evidence.items()
+                        if k in ("total","unready","not_visible","below_viewport","limited") and type(v) is int})
             return dict(metadata=metadata,media=media,missing=missing)
+
+        if backfill is not None:
+            status = await self.service.browser.navigate(self.platform,"detail",url)
+            if isinstance(status,WaitingForUser):
+                return None
+            if status not in (200,202):
+                raise CapabilityError(f"navigation_http_{status}")
+            payload = await package(await self.driver().observe("detail",url))
+            if isinstance(payload,WaitingForUser) or not payload["media"]:
+                return None
+            for field,value in backfill.metadata.items():
+                if not payload["metadata"].get(field):
+                    payload["metadata"][field] = value
+            return self.service.store.save(key,url,**payload)
 
         while True:
             if key in self.service.task.visited():

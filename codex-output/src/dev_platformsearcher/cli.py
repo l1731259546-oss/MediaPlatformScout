@@ -118,6 +118,7 @@ async def browser_pages(args, service, cfg):
 
         fetch.recover_failure = recover_failure
         fetch.restart = restart
+        fetch.backfill = source.backfill
         try:
             yield fetch
         finally:

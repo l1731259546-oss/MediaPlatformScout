@@ -2,7 +2,6 @@
 import asyncio
 import base64
 import json
-import re
 from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -19,12 +18,9 @@ class InputPlan:
     tail: bool = False
 
 
-def _missing_visuals_only(reason):
-    clauses = [clause.strip() for clause in re.split(r"[，。；、,;]",reason) if clause.strip()]
-    return bool(clauses) and all(re.fullmatch(
-        r"(?:无可确认的作品预览|无可用画面|缺少(?:作品)?(?:预览(?:图)?|画面|图片)|"
-        r"无图可核实|无法(?:目视)?核实(?:作品)?(?:画面|预览|图片)?)+",clause)
-        for clause in clauses)
+@dataclass(frozen=True)
+class PreviewDirective:
+    """Reviewer requests a Collector revisit without persisting a judgment."""
 
 
 class ReviewExecutor:
@@ -91,7 +87,7 @@ class ReviewExecutor:
         return [SystemMessage(content=self.prompt), HumanMessage(
             content=[{"type":"text","text":prompt}, *parts])], note
 
-    async def attempt(self, cap: Capture, version: int, *, plan=None, trace_id=None) -> ReviewAttempt:
+    async def attempt(self, cap: Capture, version: int, *, plan=None, trace_id=None, preview_state=None, preview_report=None) -> ReviewAttempt | PreviewDirective:
         async with self.lock:
             current = self.store.task.progress().requirement
             if current.version != version or not any(
@@ -106,8 +102,28 @@ class ReviewExecutor:
                 async with asyncio.timeout(self.limits(cap).timeout_seconds):
                     messages, note = await asyncio.to_thread(self.prepare, cap, current.text,
                                                              plan or self.initial(cap))
+                    if preview_state:
+                        labels = {"first_missing":"初次缺图","still_missing":"已补图仍缺图",
+                                  "recovered":"补图成功"}
+                        messages[0] = SystemMessage(content=self.prompt+"\n当前缺图状态："+labels[preview_state])
                     answer = await self.model.ainvoke(messages)
                     obj = response_object(answer, "reviewer")
+                    if preview_state in ("first_missing","still_missing"):
+                        proposed = obj.get("action",obj.get("decision"))
+                        expected = "request_preview" if preview_state=="first_missing" else "不通过"
+                        fields = {"action","reason"} if preview_state=="first_missing" else {
+                            "decision","reason","evidence_note"}
+                        valid = (proposed==expected and set(obj)==fields
+                                 and all(isinstance(v,str) for v in obj.values())
+                                 and 0<len(obj["reason"].strip())<=self.budget.max_reason_chars)
+                        if preview_report:
+                            preview_report(proposed if proposed in ("request_preview","通过","不通过") else "invalid",
+                                           expected,not valid)
+                        if preview_state=="first_missing":
+                            return PreviewDirective()
+                        if not valid:
+                            obj = dict(decision="不通过",reason="已补图仍无可用画面",
+                                       evidence_note="补图尝试已用完")
                     if (set(obj) != {"decision", "reason", "evidence_note"}
                             or not all(isinstance(v, str) for v in obj.values())):
                         raise ResponseError("reviewer", "invalid_fields")
@@ -117,12 +133,21 @@ class ReviewExecutor:
                         raise ResponseError("reviewer", "invalid_decision")
                     if not 0 < len(obj["reason"]) <= self.budget.max_reason_chars:
                         raise ResponseError("reviewer", "invalid_reason_length")
-                    if (obj["decision"]=="不通过" and len(messages[-1].content)==1
-                            and _missing_visuals_only(obj["reason"])):
-                        raise ResponseError("reviewer","missing_visuals_only_rejection")
+                    if preview_state=="recovered" and preview_report:
+                        preview_report(obj["decision"],obj["decision"],False)
                     obj["evidence_note"] = "，".join(filter(None,[note,obj["evidence_note"].strip()]))
             except ResponseError as exc:
-                obj = {"error": exc.code}
+                if preview_state in ("first_missing","still_missing"):
+                    effective = "request_preview" if preview_state=="first_missing" else "不通过"
+                    if preview_report:
+                        preview_report(exc.code,effective,True)
+                    if preview_state=="first_missing":
+                        return PreviewDirective()
+                    obj = dict(decision="不通过",reason="已补图仍无可用画面",evidence_note="补图尝试已用完")
+                else:
+                    if preview_state=="recovered" and preview_report:
+                        preview_report(exc.code,"invalid",True)
+                    obj = {"error": exc.code}
             except Exception as exc:
                 obj = {"error":type(exc).__name__}
             return self.store.record_review(cap.key,version,capture_id=cap.id,trace_id=trace_id,**obj)

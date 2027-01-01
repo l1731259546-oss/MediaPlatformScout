@@ -2,7 +2,7 @@
 import asyncio
 import json
 
-from .review_execution import InputPlan, ReviewExecutor
+from .review_execution import InputPlan, PreviewDirective, ReviewExecutor
 from .task_planning import ResponseError, response_object
 from .work_store import Capture, ReviewAttempt
 
@@ -41,12 +41,14 @@ class ReviewRecovery:
                          max(1, context["max_chars"] // (2 if visual else 1)),
                          obj["section"] == "tail")
 
-    async def review(self, cap: Capture, version: int, *, trace_id=None) -> ReviewAttempt:
+    async def review(self, cap: Capture, version: int, *, trace_id=None, **preview) -> ReviewAttempt | PreviewDirective:
         async with self.lock:
             store = self.executor.store
             history = store.reviews(cap.key, version)
             last = history[-1] if history else None
             while last is None or (last.error and not last.exhausted):
                 plan = await self._adjust(cap,last) if last else None
-                last = await self.executor.attempt(cap,version,plan=plan,trace_id=trace_id)
+                last = await self.executor.attempt(cap,version,plan=plan,trace_id=trace_id,**preview)
+                if isinstance(last,PreviewDirective):
+                    return last
             return last

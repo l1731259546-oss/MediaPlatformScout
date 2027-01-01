@@ -3,11 +3,56 @@ import base64
 import os
 import re
 import shutil
+import struct
 import subprocess
+import zlib
 
 
 class CapabilityError(RuntimeError):
     pass
+
+
+def blank_preview(png: bytes) -> bool:
+    """Recognize uniform RGB/RGBA browser screenshots."""
+    if len(png)<33 or png[:16]!=b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR":
+        return False
+    width,height,depth,color,compression,method,interlace = struct.unpack_from(">IIBBBBB",png,16)
+    channels = {2:3,6:4}.get(color)
+    if not channels or not 0<width*height<=4_194_304 or (depth,compression,method,interlace)!=(8,0,0,0):
+        return False
+    offset, blocks = 8, []
+    while offset+12<=len(png):
+        size,kind = struct.unpack_from(">I4s",png,offset)
+        end = offset+12+size
+        if end>len(png):
+            return False
+        if kind==b"IDAT":
+            blocks.append(png[offset+8:end-4])
+        offset = end
+    stride = width*channels+1
+    inflater = zlib.decompressobj()
+    try:
+        rows = inflater.decompress(b"".join(blocks),stride*height+1)
+    except zlib.error:
+        return False
+    if len(rows)!=stride*height or not inflater.eof:
+        return False
+    pixel = rows[1:1+channels]
+    zero = bytes(channels)
+
+    def expected(up):
+        def residual(predictor):
+            return bytes((value-estimate)%256 for value,estimate in zip(pixel,predictor))
+        half_up = bytes(value//2 for value in up)
+        average = bytes((a+b)//2 for a,b in zip(pixel,up))
+        # PNG filters in order: None, Sub, Up, Average, Paeth.
+        return tuple(residual(first)+residual(rest)*(width-1) for first,rest in
+                     ((zero,zero),(zero,pixel),(up,up),(half_up,average),(up,pixel)))
+
+    first, following = expected(zero),expected(pixel)
+    return all(rows[start]<5 and rows[start+1:start+stride]==
+               (first if start==0 else following)[rows[start]]
+               for start in range(0,len(rows),stride))
 
 
 # Fixed code, no model-supplied selectors or expressions. Return visible references,
@@ -44,15 +89,24 @@ OBSERVE = r"""(() => {
    if((!modal||modal.contains(b))&&!b.disabled&&!b.closest('a,[aria-disabled=true]')&&(!b.closest('form')||!!modal&&b.type==='button'))
      add('button',b,{index});
  });
+ const previewEvidence={total:0,unready:0,not_visible:0,below_viewport:0,limited:0};
  for(const e of scope.querySelectorAll('img,video,canvas,iframe,[role=img]')){
-   if(e.tagName==='IMG'&&(!e.complete||!e.naturalWidth))continue;
-   add('media',e,{kind:e.tagName.toLowerCase()});
+   previewEvidence.total++;
+   const rect=e.getBoundingClientRect(),style=getComputedStyle(e);
+   if(rect.width>=32&&rect.height>=32&&rect.top>=innerHeight&&style.visibility==='visible'&&+style.opacity>0&&
+      !e.closest('[inert],[aria-hidden=true]'))previewEvidence.below_viewport++;
+   if((e.tagName==='IMG'&&(!e.complete||!e.naturalWidth))||
+      (e.tagName==='VIDEO'&&e.readyState<2)){previewEvidence.unready++;continue}
+   const box=visible(e);
+   if(!box){previewEvidence.not_visible++;continue}
+   if(nodes.length>=160){previewEvidence.limited++;continue}
+   nodes.push({type:'media',name:name(e),box,kind:e.tagName.toLowerCase()});
  }
  for(const e of scope.querySelectorAll('h1,h2,h3,p,li,dt,dd,figcaption,[role=heading],div:not(:has(*)),span:not(:has(*))')){
    if(text.length>=48)break;
    if(visible(e)&&e.innerText?.trim())text.push(e.innerText.trim().slice(0,400));
  }
- return {url:location.href,snapshot:document.title.slice(0,256),nodes,text,
+ return {url:location.href,snapshot:document.title.slice(0,256),nodes,text,previewEvidence,
     modal:!!modal,loginOnly:password&&!publicContent,busy:document.readyState==='loading'||[...scope.querySelectorAll('[aria-busy=true],[role=progressbar]')].some(visible),
     viewport:[innerWidth,innerHeight],y:Math.round(scrollY),
     bottom:scrollY+innerHeight>=document.documentElement.scrollHeight-2};

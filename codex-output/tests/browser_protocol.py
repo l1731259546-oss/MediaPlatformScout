@@ -76,7 +76,7 @@ async def run():
     from langchain_core.messages import AIMessage
     from tempfile import TemporaryDirectory
     from dev_platformsearcher.config import MediaBudget, ReviewBudget
-    from dev_platformsearcher.review_execution import ReviewExecutor
+    from dev_platformsearcher.review_execution import PreviewDirective, ReviewExecutor
     from dev_platformsearcher.reviewer import _PROMPT
     from dev_platformsearcher.task_state import TaskState
     from dev_platformsearcher.work_store import WorkStore
@@ -96,10 +96,17 @@ async def run():
         async def inline(function,*args):
             return function(*args)
         with patch("asyncio.to_thread",side_effect=inline):
-            first = await reviewer.attempt(capture,1)
-            assert first.error=="reviewer.missing_visuals_only_rejection" and first.decision is None
-            second = await reviewer.attempt(capture,1,plan=reviewer.initial(capture))
-            assert second.decision=="通过" and "无可用画面" in second.evidence_note
+            outcomes = []
+            def report(*args):
+                outcomes.append(args)
+            first = await reviewer.attempt(capture,1,preview_state="first_missing",preview_report=report)
+            assert isinstance(first,PreviewDirective) and not works.reviews(key,1)
+            second = await reviewer.attempt(capture,1,preview_state="still_missing",preview_report=report)
+            assert second.decision=="不通过" and "已补图" in second.reason
+            assert model.ainvoke.await_count==2
+            assert "当前缺图状态：初次缺图" in model.ainvoke.call_args_list[0].args[0][0].content
+            assert "当前缺图状态：已补图仍缺图" in model.ainvoke.call_args_list[1].args[0][0].content
+            assert outcomes==[("不通过","request_preview",True),("通过","不通过",True)]
             assert "Blu-Anime Girl" in model.ainvoke.call_args.args[0][-1].content[0]["text"]
     data=dom()
     assert permitted(URL,("https","example.invalid"))

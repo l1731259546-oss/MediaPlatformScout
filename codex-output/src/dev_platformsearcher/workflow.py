@@ -14,12 +14,12 @@ from .config import RuntimeConfig
 from .diagnostics import error_detail
 from .models import ModelCall
 from .observability import TaskTrace
-from .review_execution import ReviewExecutor
+from .review_execution import PreviewDirective, ReviewExecutor
 from .review_replanning import ReviewRecovery
 from .reviewer import create_reviewer
 from .task_planning import CollectionPlan, TaskPlanner
 from .task_state import TaskState
-from .work_store import WorkStore
+from .work_store import Capture, WorkStore
 
 
 
@@ -97,6 +97,13 @@ class _Dispatch:
         return None if self.stopped() else self.plan.collector_instruction(task)
 
 
+@dataclass(frozen=True)
+class PreviewRequest:
+    owner: object
+    capture: Capture
+    version: int
+
+
 class Workflow:
     """Single coordinator for one task, independent of the number of connected clients."""
 
@@ -159,8 +166,12 @@ class Workflow:
             if not self.task.progress().remaining:
                 return "budget"
             # Only the producer mutates Exploration, never during its worker thread.
-            while self._feedback:
-                owner, capture_id = self._feedback.popleft()
+            for _ in range(len(self._feedback)):
+                feedback = self._feedback.popleft()
+                if isinstance(feedback,PreviewRequest):
+                    self._feedback.append(feedback)
+                    continue
+                owner, capture_id = feedback
                 if owner is exploration:
                     change = owner.reviewed(capture_id)
                     if change:
@@ -208,6 +219,8 @@ class Workflow:
                 self._peak = max(self._peak, self._queued)
                 self._emit("work", capture_id=cap.id, platform=cap.key.platform,
                            work_id=cap.key.work_id)
+                if getattr(self,"_preview_backfill",None):
+                    self._preview_candidates.add(cap.id)
                 self._queue.put_nowait((exploration, cap.key, cap.id))
             if result.action == "stop":
                 return "budget"
@@ -223,12 +236,29 @@ class Workflow:
                 item = self._queue.get_nowait()
             if item is None or self.stopping:
                 break
-            owner, key, capture_id = item
+            owner, key, capture_id = item[:3]
+            preview_state = item[3] if len(item)>3 else None
             version = owner.plan.snapshot.requirement.version
             cap = next(c for c in self.store.captures(key) if c.id == capture_id)
+            if (capture_id in getattr(self,"_preview_candidates",()) and
+                    cap.metadata.get("media_source")=="unavailable" and
+                    (key,version) not in self._preview_attempted):
+                self._preview_candidates.discard(capture_id)
+                self._preview_attempted.add((key,version))
+                preview_state = "first_missing"
+            preview = {}
+            if preview_state:
+                def report(proposed,effective,drift):
+                    self._emit("preview_decision",capture_id=capture_id,review_version=version,
+                               preview_state=preview_state,proposed=proposed,effective=effective,drift=drift)
+                preview = dict(preview_state=preview_state,preview_report=report)
             self._activity("reviewer", "reviewing", capture_id=capture_id)
             with self._span("workflow.review", requirement_version=version):
-                row = await self.recovery.review(cap, version, trace_id=self._trace_id)
+                row = await self.recovery.review(cap, version, trace_id=self._trace_id, **preview)
+            if isinstance(row,PreviewDirective):
+                self._feedback.append(PreviewRequest(owner,cap,version))
+                self._emit("preview_requested",capture_id=capture_id,review_version=version)
+                continue
             self._queued -= 1
             self._reviewed += 1
             self._passed += int(row.decision == "通过")

@@ -52,7 +52,7 @@ def mock(client, request, **kw):
         prompt = prompt[0]["text"]
     if "材料：" in prompt:
         system = body["messages"][0]["content"]
-        assert "证据不足不得单独作为不通过理由" in system and "evidence_note" in system
+        assert "已补图仍缺图时，必须判“不通过”" in system and "evidence_note" in system
         assert "与某项用户条件相冲突的具体事实" in system
         assert "详情描述本身就是内容证据" in system
         evidence = json.loads(prompt.split("材料：",1)[1])
