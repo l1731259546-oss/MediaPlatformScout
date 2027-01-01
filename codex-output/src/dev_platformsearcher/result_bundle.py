@@ -203,7 +203,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                                 entry["diagnostic_codes"] = [code]
                                 codes.add(code)
                             entry["preview_evidence"] = {k:v for k,v in data.get("preview_evidence",{}).items()
-                                if k in ("total","unready","not_visible","below_viewport","limited") and type(v) is int}
+                                if k in ("total","unready","not_visible","below_viewport","below_area","limited") and type(v) is int}
                         if entry.get("action")=="preview_capture_retry":
                             entry["diagnostic_codes"] = ["blank_preview"]
                         events.append(entry)

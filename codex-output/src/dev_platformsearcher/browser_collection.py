@@ -342,14 +342,21 @@ class BrowserFeed:
             view = await self.unobstructed("detail",view)
             if isinstance(view,WaitingForUser):
                 return view
+            def media_area(node):
+                return node["box"][2]*node["box"][3]
+
             scrolled = False
             for delay in (.5,1,1.5,2):
                 ready = not view["busy"] and not view["modal"] and not view.get("loginOnly")
-                if ready and any(n["type"]=="media" for n in view["nodes"]):
+                area = max((media_area(n) for n in view["nodes"] if n["type"]=="media"),default=0)
+                evidence = view.get("previewEvidence",{})
+                seek = (not scrolled and not view["bottom"] and (
+                    evidence.get("below_area",0)>area or
+                    (not area and (backfill is not None or evidence.get("below_viewport",0)>0))))
+                if ready and area and not seek:
                     break
                 self.check()
-                if (ready and not scrolled and not view["bottom"] and
-                        (backfill is not None or view.get("previewEvidence",{}).get("below_viewport",0)>0)):
+                if ready and seek:
                     moved = await self.driver().operate("detail",view,"scroll")
                     if isinstance(moved,WaitingForUser):
                         return moved
@@ -362,7 +369,8 @@ class BrowserFeed:
             if not view["text"] and not view["nodes"] and not view["snapshot"]:
                 raise CapabilityError("empty_detail_observation")
             nodes = view["nodes"]
-            ids = [i for i,n in enumerate(nodes) if n["type"]=="media"]
+            ids = sorted((i for i,n in enumerate(nodes) if n["type"]=="media"),
+                         key=lambda i:media_area(nodes[i]),reverse=True)
             data = visible_data(view,ids)
             texts = data["texts"]
 
@@ -374,7 +382,10 @@ class BrowserFeed:
                 metadata = dict(work_id=key.work_id,title=field("title") or view["snapshot"],
                                 author=field("author"),type="image",
                                 description="\n".join(texts[i] for i in refs(answer.get("description"),texts,recover=recover)))
-                return metadata,[ids[i] for i in refs(answer.get("media"),data["objects"],recover=recover)[:10]],recover
+                selected = [ids[i] for i in refs(answer.get("media"),data["objects"],recover=recover)]
+                if ids:
+                    selected = [ids[0],*(i for i in selected if i!=ids[0])]
+                return metadata,selected[:10],recover
 
             metadata, media_refs, recovered = await checked_answer(
                 self.service.exploration,instruction,DETAIL,data,validate,self.check,
@@ -432,7 +443,7 @@ class BrowserFeed:
                     diagnostic_code=("preview_capture_failed" if media_refs else
                                      "preview_not_selected" if ids else "preview_not_observed"),
                     preview_evidence={k:v for k,v in evidence.items()
-                        if k in ("total","unready","not_visible","below_viewport","limited") and type(v) is int})
+                        if k in ("total","unready","not_visible","below_viewport","below_area","limited") and type(v) is int})
             return dict(metadata=metadata,media=media,missing=missing)
 
         if backfill is not None:

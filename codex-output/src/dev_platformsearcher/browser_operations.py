@@ -59,13 +59,18 @@ def blank_preview(png: bytes) -> bool:
 # not inferred works. Never read input values, storage, cookies or hidden markup.
 CONTROLS = 'button,[role="button"]'
 OBSERVE = r"""(() => {
- const visible = e => {
+ const visible = (e, media=false) => {
    const b=e.getBoundingClientRect(), s=getComputedStyle(e);
    const x=Math.max(0,Math.ceil(b.left)),y=Math.max(0,Math.ceil(b.top));
    const w=Math.floor(Math.min(innerWidth,b.right))-x,h=Math.floor(Math.min(innerHeight,b.bottom))-y;
    if(w<4||h<4||s.visibility!=='visible'||+s.opacity===0||e.closest('[inert],[aria-hidden=true]'))return;
-   const hit=document.elementFromPoint(x+w/2,y+h/2);
-   if(hit&&e.contains(hit))return [x,y,w,h];
+   if(media&&e.checkVisibility&&!e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return;
+   const hits=(u,v)=>{
+     const hit=document.elementFromPoint(x+w*u,y+h*v);
+     return hit&&(e.contains(hit)||(media&&s.pointerEvents==='none'&&hit.contains(e)));
+   };
+   if(!media ? hits(.5,.5) : [[.5,.5],[.25,.25],[.75,.25],[.25,.75],[.75,.75]]
+       .filter(([u,v])=>hits(u,v)).length>=3)return [x,y,w,h];
  };
  const nodes=[], text=[];
  const name=e=>(e.getAttribute('aria-label')||e.innerText?.trim()||e.title||e.alt||
@@ -89,19 +94,29 @@ OBSERVE = r"""(() => {
    if((!modal||modal.contains(b))&&!b.disabled&&!b.closest('a,[aria-disabled=true]')&&(!b.closest('form')||!!modal&&b.type==='button'))
      add('button',b,{index});
  });
- const previewEvidence={total:0,unready:0,not_visible:0,below_viewport:0,limited:0};
+ const previewEvidence={total:0,unready:0,not_visible:0,below_viewport:0,below_area:0,limited:0};
+ const mediaNodes=[];
  for(const e of scope.querySelectorAll('img,video,canvas,iframe,[role=img]')){
    previewEvidence.total++;
    const rect=e.getBoundingClientRect(),style=getComputedStyle(e);
    if(rect.width>=32&&rect.height>=32&&rect.top>=innerHeight&&style.visibility==='visible'&&+style.opacity>0&&
-      !e.closest('[inert],[aria-hidden=true]'))previewEvidence.below_viewport++;
+      !e.closest('[inert],[aria-hidden=true]')){
+     previewEvidence.below_viewport++;
+     previewEvidence.below_area=Math.max(previewEvidence.below_area,
+         Math.floor(Math.min(rect.width,innerWidth)*Math.min(rect.height,innerHeight)));
+   }
    if((e.tagName==='IMG'&&(!e.complete||!e.naturalWidth))||
       (e.tagName==='VIDEO'&&e.readyState<2)){previewEvidence.unready++;continue}
-   const box=visible(e);
+   const box=visible(e,true);
    if(!box){previewEvidence.not_visible++;continue}
-   if(nodes.length>=160){previewEvidence.limited++;continue}
-   nodes.push({type:'media',name:name(e),box,kind:e.tagName.toLowerCase()});
+   mediaNodes.push({type:'media',name:name(e),box,kind:e.tagName.toLowerCase()});
  }
+ mediaNodes.sort((a,b)=>b.box[2]*b.box[3]-a.box[2]*a.box[3]);
+ // Keep the largest preview even on pages with many links and controls.
+ if(mediaNodes.length&&nodes.length===160)nodes.pop();
+ const available=160-nodes.length;
+ previewEvidence.limited=mediaNodes.length-Math.min(mediaNodes.length,available);
+ nodes.push(...mediaNodes.slice(0,available));
  for(const e of scope.querySelectorAll('h1,h2,h3,p,li,dt,dd,figcaption,[role=heading],div:not(:has(*)),span:not(:has(*))')){
    if(text.length>=48)break;
    if(visible(e)&&e.innerText?.trim())text.push(e.innerText.trim().slice(0,400));

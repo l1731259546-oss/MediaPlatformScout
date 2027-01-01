@@ -55,7 +55,7 @@ def setup(root,mode):
             objects=view["objects"]
             if "详情观察" in text:
                 result=dict(title=0,author=None,description=[int(i) for i,t in view["texts"].items()
-                    if "作者公开说明" in t],media=[int(i) for i in objects]+([999] if mode=="offline" else []))
+                    if "作者公开说明" in t],media=[] if mode=="offline-detail" else [int(i) for i in objects]+([999] if mode=="offline" else []))
             else:
                 works=[int(i) for i,n in objects.items() if n["name"].startswith("作品")]
                 more=next((int(i) for i,n in objects.items() if n["name"]=="Load more"),None)
@@ -129,25 +129,25 @@ def setup(root,mode):
             await start(driver,page)
     BrowserUseExecutor._start = restartable
 
-    preview_reads = 0
     preview_retry = False
     blank_sent = False
 
     async def exchange(driver,line):
-        nonlocal preview_reads,preview_retry,blank_sent
+        nonlocal preview_retry,blank_sent
         request=json.loads(line)
         page=next(p for p in driver.session._context.pages if p.slot==request["target"])
         if mode=="offline-detail" and request["action"]=="inspect" and page.url.endswith(("a02.html","a05.html")):
             attempts[page.url] = attempts.get(page.url,0)+1
             if page.url.endswith("a05.html") or attempts[page.url]==1:
                 raise BrowserUseError("driver_command_timeout")
-        if mode=="offline-detail" and page.url.endswith("a01.html") and request["action"]=="crop" and not preview_retry:
-            preview_retry = True
-            raise BrowserUseError("stale_reference")
+        if mode=="offline-detail" and page.url.endswith("a01.html") and request["action"]=="crop":
+            assert request["node"]["name"]=="main preview"
+            if not preview_retry:
+                preview_retry = True
+                raise BrowserUseError("stale_reference")
         def advance(*args,**kw):
             page.k=getattr(page,"k",0)+1
         def read(script):
-            nonlocal preview_reads
             assert script==OBSERVE
             view = observe(page)
             if mode=="offline-detail" and (page.url.endswith("a04.html") or
@@ -157,12 +157,15 @@ def setup(root,mode):
                 view["previewEvidence"] = dict(total=1,unready=1,not_visible=0,limited=0)
                 # Keep this mock at the observed bottom with a pending preview.
                 view["bottom"] = True
-            if mode=="offline-detail" and page.url.endswith("a01.html") and request["action"]=="inspect":
-                preview_reads += 1
-                if preview_reads<=2 or not getattr(page,"k",0):
-                    view["nodes"] = []
-                    view["previewEvidence"] = dict(total=1,unready=0,not_visible=1,below_viewport=1,limited=0)
+            if mode=="offline-detail" and page.url.endswith("a01.html"):
+                thumbnail = dict(type="media",kind="img",name="thumbnail",box=[10,10,32,32])
+                view["nodes"] = [thumbnail]
+                if not getattr(page,"k",0):
+                    view["previewEvidence"] = dict(total=2,unready=1,not_visible=1,
+                                                   below_viewport=1,below_area=40000,limited=0)
                     view["bottom"] = False
+                else:
+                    view["nodes"].append(dict(type="media",kind="img",name="main preview",box=[10,50,200,200]))
             return view
         def screenshot(*args,**kwargs):
             nonlocal blank_sent
