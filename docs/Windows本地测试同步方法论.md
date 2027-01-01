@@ -21,7 +21,7 @@
 | Tang（Windows 本地） | 粘贴启动命令、核对预填参数、点开始、处理登录/人工验证、授权 Muse 接管电脑取包 |
 | Muse（云电脑） | 生成每轮命令、接管取 result.zip、上传阿里云盘、读包分析、指挥 Codex、提交推送 GitHub |
 | Codex（云电脑） | 编码修复、零模型回归、同步项目文档 |
-| 阿里云盘 | 结果包归档：`ForBotWorkSpace/Muse任务文件/Windows本地测试result包/` |
+| 阿里云盘 | 结果包归档：`ForBotWorkSpace/Muse任务文件/Dev_MediaPlatformScout/Windows本地测试result包/` |
 
 ## 4. 一轮同步的完整流程
 
@@ -82,7 +82,7 @@ result.zip
 
 - Windows 本地 clone 仓库，`codex-output/.env` 手填模型三角色与 `OPENAI_API_KEY`/`OPENAI_BASE_URL`。
 - `uv sync` 装依赖；browser-use 组件装到 `codex-output/tools/browser-use/.venv`；Chromium 就绪；doctor 全 OK。
-- 阿里云盘建 `ForBotWorkSpace/Muse任务文件/Windows本地测试result包/`（Muse 已建）。
+- 阿里云盘建 `ForBotWorkSpace/Muse任务文件/Dev_MediaPlatformScout/Windows本地测试result包/`（Muse 已建）。
 - Tang 授权 Muse 接管电脑取包的范围：只取 inbox 下的 result.zip。
 
 ## 6. 异常处理
