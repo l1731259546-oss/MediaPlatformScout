@@ -50,6 +50,8 @@ def setup(root,mode):
                 more=next((int(i) for i,n in objects.items() if n["name"]=="Load more"),None)
                 result=dict(works=works,action="more" if more is not None else
                             "end" if view["bottom"] else "scroll",target=more)
+                if mode=="offline-detail" and more is not None and works:
+                    result.update(action="end",target=None)
                 if mode=="offline-detail" and more is None and works and injected<2:
                     result["action"] = "invalid_action"
                     injected += 1

@@ -150,8 +150,34 @@ class BrowserFeed:
             return data
         return await self.driver().observe("feed",self.url)
 
+    def continuation(self, view):
+        next_links = [i for i,node in enumerate(view["nodes"])
+                      if node["type"]=="link" and "next" in node.get("rel","").split()
+                      and permitted(node["url"],self.origin) and node["url"] not in self.pages]
+        if len(next_links)==1:
+            return "next",next_links[0]
+        more = []
+        for i,node in enumerate(view["nodes"]):
+            try:
+                button(node,False)
+            except CapabilityError:
+                continue
+            more.append(i)
+        if len(more)==1:
+            return "more",more[0]
+        return None
+
     async def advance(self, action, target, view):
         self.check()
+        if action=="end" or (action in ("scroll","wait") and view["bottom"]):
+            if view["busy"]:
+                action = "wait"
+            else:
+                continuation = self.continuation(view)
+                if continuation:
+                    action,target = continuation
+                elif action=="end" and not view["bottom"]:
+                    action = "scroll"
         if action=="next":
             dest = view["nodes"][target]["url"]
             if dest in self.pages:
@@ -164,16 +190,20 @@ class BrowserFeed:
             if isinstance(notice,WaitingForUser):
                 return notice
         if action=="end":
-            if not view["bottom"] or view["busy"] or any("next" in n.get("rel","").split()
-                    for n in view["nodes"] if n["type"]=="link" and permitted(n["url"],self.origin)):
-
-                raise CapabilityError("unconfirmed_feed_end")
+            # The model's end signal is only a proposal. Probe the bottom
+            # for lazy loading, including lists that still report bottom=true.
             for _ in range(2):
+                self.check()
+                notice = await self.driver().operate("feed",view,"scroll")
+                if isinstance(notice,WaitingForUser):
+                    return notice
                 await asyncio.sleep(2.5)
                 self.check()
                 current = await self.read()
-                if current!=view:
+                if current != view:
                     return current
+            self.service.completion_evidence = dict(bottom=True,busy=False,next_link=False,
+                load_more=False,probe_rounds=2,page_changed=False)
             return None
         # Poll the same document after an action before asking the model again.
         for delay in (.6, 1, 2):
@@ -227,7 +257,7 @@ class BrowserFeed:
                 if recover:
                     # An ambiguous response may still contain confirmed work links.
                     # Never execute its targeted navigation or trust its end signal.
-                    action = "wait" if data["busy"] or data["bottom"] else "scroll"
+                    action = "wait" if data["busy"] else "scroll"
                     return [indices[i] for i in chosen],action,None,True
                 action = obj.get("action")
                 target = obj.get("target")
@@ -249,10 +279,6 @@ class BrowserFeed:
                 owner,instruction,LIST,inputs,validate,self.check,
                 dict(works=sorted(work_refs),next=sorted(link_refs),more=sorted(button_refs)),
                 self.report_validation)
-            if not chosen and action in ("end","scroll","wait") and data["bottom"] and not data["busy"]:
-                next_links = [i for i in links if "next" in nodes[i].get("rel","").split()]
-                if len(next_links)==1:
-                    action,target = "next",next_links[0]
             if action=="human":
                 return WaitingForUser("请确认当前列表可用后继续")
             batch = BrowserBatch()
@@ -271,9 +297,9 @@ class BrowserFeed:
             reference_failures = reference_failures+1 if recovered else 0
             if reference_failures>=3:
                 raise CapabilityError("collector_no_valid_work_references")
-            if not chosen and not self.seen and action=="end":
-                raise CapabilityError("no_readable_work_links")
             current = await self.advance(action,target,data)
+            if current is None and not self.seen:
+                raise CapabilityError("no_readable_work_links")
             if current is None or isinstance(current,WaitingForUser):
                 return current
             changed = (current["url"] != data["url"] or current["y"] != data["y"]

@@ -98,6 +98,16 @@ async def browser_pages(args, service, cfg):
                 if isinstance(notice,WaitingForUser):
                     return notice
             return batch
+        def restart():
+            # Revisit only the original authorized list, preserving work identities.
+            source.url = args.browser_url
+            source.opened = False
+            source.pages = {source.url}
+            source.pending = None
+            source.failures = 0
+            source.stall_started = None
+
+        fetch.restart = restart
         try:
             yield fetch
         finally:
@@ -158,8 +168,10 @@ def _build_service(args, task, cfg, calls, progress=None):
                     return "terminated"
         Intervention = BrowserService
     trace = TaskTrace(task.task_id,cfg.langsmith,module_id="B16") if cfg.langsmith.tracing else None
-    return Intervention.create(task,cfg,backend="opencli" if args.backend=="hybrid" else args.backend,
-                               trace=trace, on_call=calls.append if args.dev else None)
+    service = Intervention.create(task,cfg,backend="opencli" if args.backend=="hybrid" else args.backend,
+                               trace=trace, on_call=calls.append)
+    service.model_call_count = lambda: len(calls)
+    return service
 
 
 async def serve(args, pipe, setup, *, progress=None):

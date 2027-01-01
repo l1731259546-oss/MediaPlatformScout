@@ -52,10 +52,12 @@ class Exploration:
         self.decisions = deque(maxlen=20)
         self.empty = 0
         self.escalated = False
+        self.completion_instruction = ""
 
     @property
     def direction(self):
-        return self.plan.queries[self.index]
+        direction = self.plan.queries[self.index]
+        return direction+"\n本轮探索指令："+self.completion_instruction if self.completion_instruction else direction
 
     def _adjust(self, reason):
         if self.changes >= 3 or len(self.plan.queries) < 2:

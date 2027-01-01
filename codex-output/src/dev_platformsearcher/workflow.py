@@ -148,7 +148,8 @@ class Workflow:
     async def _plan(self, platforms, exclusions):
         self._activity("orchestrator", "planning")
         with self._span("workflow.plan"):
-            plan = await self.planner.aplan(self.task, platforms=platforms, exclusions=exclusions)
+            plan = await self.planner.aplan(self.task, platforms=platforms, exclusions=exclusions,
+                                            **({"guidance":self._completion_guidance} if getattr(self,"_completion_guidance","") else {}))
         self._activity("orchestrator", "dispatching")
         return Exploration(self.store, _Dispatch(plan, lambda: self.stopping), self.collector)
 

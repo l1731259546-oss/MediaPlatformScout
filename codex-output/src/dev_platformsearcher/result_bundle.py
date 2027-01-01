@@ -59,6 +59,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     codes = set()
     failure = safe_failure(state.get("failure_detail",{}))
     blocker = None
+    completion = []
     if task_dir:
         db = Path(task_dir)/"task.sqlite3"
         try:
@@ -85,6 +86,20 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                         saved = safe_failure(data)
                         if saved and (not failure or saved["stack"]):
                             failure = saved
+                    if kind=="completion_review" and data.get("decision") in ("finish","continue","replan"):
+                        # Record decisions and program evidence. The model's natural language
+                        # rationale stays in the local journal, which can contain private task data.
+                        evidence = data.get("summary",{}).get("collector_evidence",{})
+                        entry = dict(round=data["round"],decision=data["decision"],
+                                     stop_candidate=data["stop_candidate"],
+                                     collector_evidence={k:v for k,v in evidence.items()
+                                         if k in ("bottom","busy","next_link","load_more","probe_rounds","page_changed")
+                                         and type(v) in (bool,int)})
+                        if data.get("reason") in ("review_round_limit","review_interrupted",
+                                                  "hard_stop_during_review","unrecoverable_workflow_error"):
+                            entry["reason_code"] = data["reason"]
+                        completion.append(entry)
+                        events.append(dict(seq=seq,time_ns=ns,kind=kind,**entry))
                     if kind in {"started","activity","review","finished","work","page"}:
                         entry = dict(seq=seq,time_ns=ns,kind=kind)
                         entry.update({k:data[k] for k in COUNTS if type(data.get(k)) is int})
@@ -115,7 +130,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     summary = dict(schema=1, run_id=run_id, task_id=state.get("task_id") or None,
                    created_at=datetime.now(timezone.utc).isoformat(), backend=backend,
                    phase=state["phase"], reason=reason, worker_exit=exit_code,
-                   counts=counts, local_final_html=final_exists, diagnostics=sorted(codes), failure=failure,
+                   counts=counts, local_final_html=final_exists, diagnostics=sorted(codes), failure=failure, completion_reviews=completion,
                    omissions=["原始网页截图、作品图像、完整网址及原始文本留在本机"])
     # Build a passive HTML summary. The original report may embed private
     # images or unrecognized personal information, so never copy it wholesale.
@@ -142,6 +157,11 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                 markdown += "\n没有收到可导出的异常堆栈。\n"
         if codes:
             markdown += "\n诊断代码：" + ", ".join(sorted(codes)) + "\n"
+        if completion:
+            markdown += "\n## 完结审查\n"
+            for entry in completion:
+                markdown += (f"\n- 第 {entry['round']} 轮 · {entry['decision']} · "
+                             f"{entry.get('reason_code',entry['stop_candidate'])}\n")
         out.writestr("summary.md",markdown)
         out.writestr("html/final.html" if final_exists else "html/partial.html", view)
         out.writestr("logs/events.jsonl", "".join(json.dumps(e,ensure_ascii=False)+"\n" for e in events))

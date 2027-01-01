@@ -193,10 +193,13 @@ class TaskPlanner:
         return self._finish(task, state, selected, excluded, result)
 
     async def aplan(self, task: TaskState, *, platforms: Iterable[str] = (),
-                    exclusions: Iterable[str] = ()) -> CollectionPlan:
+                    exclusions: Iterable[str] = (), guidance: str = "") -> CollectionPlan:
         state = task.progress()
         selected, excluded = _terms(platforms, "platforms"), _terms(exclusions, "exclude")
-        result = await self.orchestrator.ainvoke(
-            self._request(state, selected, excluded), interrupt_before=["tools"],
-        )
+        request = self._request(state, selected, excluded)
+        if guidance:
+            role, message = request["messages"][0]
+            request["messages"][0] = (role,message+"\n完结审查建议，仅调整现有授权范围内的搜索方向："
+                                      +json.dumps(guidance,ensure_ascii=False))
+        result = await self.orchestrator.ainvoke(request, interrupt_before=["tools"])
         return self._finish(task, state, selected, excluded, result)

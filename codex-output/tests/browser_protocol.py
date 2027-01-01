@@ -101,7 +101,8 @@ async def run():
                 assert str(exc)=="missing"
             else:
                 raise AssertionError("silent fallback")
-        driver.operate.assert_not_called()
+        assert driver.operate.await_count==2
+        driver.operate.reset_mock()
     feed.version = 1
     modal = dict(data,modal=True,loginOnly=True,nodes=[dict(type="button",name="Close")])
     driver.observe.return_value = data
@@ -124,7 +125,7 @@ async def run():
                 batch = await retry_feed.fetch("x")
                 assert len(batch)==1 and batch[0].source==short["nodes"][0]["url"]
                 if not corrected:
-                    assert retry_feed.pending[:2]==("wait",None)
+                    assert retry_feed.pending[:2]==("scroll",None)
             finally:
                 driver.operate.assert_not_called()
         assert retry.await_count==2
@@ -141,7 +142,8 @@ async def run():
     assert broken.await_count==3
     service._activity.assert_any_call("collector","validation_recovery",
                                       diagnostic_code="collector.malformed_json_object")
-    driver.operate.assert_not_called()
+    driver.operate.assert_awaited_once()
+    driver.operate.reset_mock()
     rejected = AsyncMock(return_value=dict(works=[99],action="next",target=99))
     driver.observe.return_value = sparse
     retry_feed = BrowserFeed(service,driver,lambda:driver,"example.invalid",URL)
@@ -153,7 +155,8 @@ async def run():
         else:
             raise AssertionError("invalid references must stop after bounded recovery")
     assert rejected.await_count==6 and not retry_feed.seen
-    driver.operate.assert_not_called()
+    assert driver.operate.await_count==2
+    driver.operate.reset_mock()
     next_url = URL+"?page=2"
     next_only = dict(data,nodes=[dict(data["nodes"][0],url=next_url,rel="next")])
     next_view = dict(data,url=next_url)
@@ -165,6 +168,16 @@ async def run():
         assert len(await paging.fetch("x"))==1
         assert paging.url==next_url and pager.feed.await_count==2
         pager.operate.assert_not_called()
+    delayed_view = deepcopy(short)
+    delayed_view["nodes"][0]["url"] = "https://example.invalid/delayed"
+    delayed = SimpleNamespace(feed=AsyncMock(return_value=short),
+                              observe=AsyncMock(side_effect=[short,delayed_view]),operate=AsyncMock())
+    delayed_feed = BrowserFeed(service,delayed,lambda:delayed,"example.invalid",URL)
+    with patch("asyncio.sleep",AsyncMock()),patch("dev_platformsearcher.browser_collection.ask",
+              AsyncMock(return_value=dict(works=[0],action="end",target=None))):
+        assert (await delayed_feed.fetch("x"))[0].source==short["nodes"][0]["url"]
+        assert (await delayed_feed.fetch("x"))[0].source==delayed_view["nodes"][0]["url"]
+    assert delayed.operate.await_count==2
     # Browser rendering and virtualized lists often remain identical for a few
     # observations after a scroll. They should keep waiting until a real timeout.
     stall_driver=SimpleNamespace(feed=AsyncMock(return_value=data),observe=AsyncMock(return_value=data),
