@@ -23,6 +23,21 @@ class PreviewDirective:
     """Reviewer requests a Collector revisit without persisting a judgment."""
 
 
+def review_fields(obj, limit):
+    """Normalize presentation details while keeping binary decisions strict."""
+    decision,reason,note = obj.get("decision"),obj.get("reason"),obj.get("evidence_note")
+    if not isinstance(decision,str) or decision.strip() not in ("通过","不通过"):
+        raise ResponseError("reviewer","invalid_decision")
+    if not isinstance(reason,str) or not reason.strip():
+        raise ResponseError("reviewer","invalid_reason")
+    if note is not None and not isinstance(note,str):
+        raise ResponseError("reviewer","invalid_evidence_note")
+    reason = reason.strip()
+    if len(reason)>limit:
+        reason = reason[:limit-1].rstrip()+"…" if limit>1 else reason[0]
+    return dict(decision=decision.strip(),reason=reason,evidence_note=(note or "").strip())
+
+
 class ReviewExecutor:
     def __init__(self, store: WorkStore, reviewer, budget: ReviewBudget):
         self.store = store
@@ -106,6 +121,9 @@ class ReviewExecutor:
                         labels = {"first_missing":"初次缺图","still_missing":"已补图仍缺图",
                                   "recovered":"补图成功"}
                         messages[0] = SystemMessage(content=self.prompt+"\n当前缺图状态："+labels[preview_state])
+                    if previous and previous[-1].error.startswith("reviewer."):
+                        messages[0].content += ("\n上次回答结构校验失败（"+previous[-1].error+
+                            "）。按当前缺图状态要求的 JSON 字段重新输出，只给一个对象。")
                     answer = await self.model.ainvoke(messages)
                     obj = response_object(answer, "reviewer")
                     if preview_state in ("first_missing","still_missing"):
@@ -124,15 +142,7 @@ class ReviewExecutor:
                         if not valid:
                             obj = dict(decision="不通过",reason="已补图仍无可用画面",
                                        evidence_note="补图尝试已用完")
-                    if (set(obj) != {"decision", "reason", "evidence_note"}
-                            or not all(isinstance(v, str) for v in obj.values())):
-                        raise ResponseError("reviewer", "invalid_fields")
-                    obj["decision"] = obj["decision"].strip()
-                    obj["reason"] = obj["reason"].strip()
-                    if obj["decision"] not in ("通过", "不通过"):
-                        raise ResponseError("reviewer", "invalid_decision")
-                    if not 0 < len(obj["reason"]) <= self.budget.max_reason_chars:
-                        raise ResponseError("reviewer", "invalid_reason_length")
+                    obj = review_fields(obj,self.budget.max_reason_chars)
                     if preview_state=="recovered" and preview_report:
                         preview_report(obj["decision"],obj["decision"],False)
                     obj["evidence_note"] = "，".join(filter(None,[note,obj["evidence_note"].strip()]))

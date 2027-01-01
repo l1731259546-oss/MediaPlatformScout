@@ -252,9 +252,13 @@ class Workflow:
                     self._emit("preview_decision",capture_id=capture_id,review_version=version,
                                preview_state=preview_state,proposed=proposed,effective=effective,drift=drift)
                 preview = dict(preview_state=preview_state,preview_report=report)
+            def report_attempt(attempt):
+                self._emit("review_error",capture_id=attempt.capture_id,review_version=attempt.version,
+                           attempt=attempt.attempt,error=attempt.error,exhausted=attempt.exhausted)
+
             self._activity("reviewer", "reviewing", capture_id=capture_id)
             with self._span("workflow.review", requirement_version=version):
-                row = await self.recovery.review(cap, version, trace_id=self._trace_id, **preview)
+                row = await self.recovery.review(cap, version, trace_id=self._trace_id, attempt_report=report_attempt, **preview)
             if isinstance(row,PreviewDirective):
                 self._feedback.append(PreviewRequest(owner,cap,version))
                 self._emit("preview_requested",capture_id=capture_id,review_version=version)
@@ -265,7 +269,7 @@ class Workflow:
             self._emit("review", capture_id=row.capture_id, platform=key.platform,
                        work_id=key.work_id, review_version=row.version, attempt=row.attempt,
                        decision=row.decision, reason=row.reason, evidence_note=row.evidence_note,
-                       exhausted=row.exhausted)
+                       exhausted=row.exhausted, error=row.error)
             self._feedback.append((owner, capture_id))
         self._activity("reviewer", "stopped")
 

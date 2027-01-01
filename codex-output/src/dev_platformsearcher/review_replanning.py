@@ -41,7 +41,7 @@ class ReviewRecovery:
                          max(1, context["max_chars"] // (2 if visual else 1)),
                          obj["section"] == "tail")
 
-    async def review(self, cap: Capture, version: int, *, trace_id=None, **preview) -> ReviewAttempt | PreviewDirective:
+    async def review(self, cap: Capture, version: int, *, trace_id=None, attempt_report=None, **preview) -> ReviewAttempt | PreviewDirective:
         async with self.lock:
             store = self.executor.store
             history = store.reviews(cap.key, version)
@@ -51,4 +51,6 @@ class ReviewRecovery:
                 last = await self.executor.attempt(cap,version,plan=plan,trace_id=trace_id,**preview)
                 if isinstance(last,PreviewDirective):
                     return last
+                if last.error and attempt_report:
+                    attempt_report(last)
             return last

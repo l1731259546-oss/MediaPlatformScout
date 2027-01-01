@@ -291,7 +291,7 @@ class Console:
         if img:
             self.files[img[0]] = img[1]
         self.state["reviews"].insert(0,dict(id=d["work_id"],title=json.loads(cap[0]).get("title"),
-            decision=d["decision"],reason=d["reason"],note=d["evidence_note"],
+            decision=d["decision"],reason=d["reason"] or d.get("error",""),note=d["evidence_note"],
             source=cap[1],image=img[0] if img else None))
 
     def snapshot(self):

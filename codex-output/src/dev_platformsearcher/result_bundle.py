@@ -28,6 +28,7 @@ DIAGNOSTIC_CODES = re.compile(
 
 
 ERROR_TYPE = re.compile(r"[A-Za-z_]\w{0,79}",re.ASCII)
+REVIEW_CODE = re.compile(r"(?:reviewer\.[a-z][a-z0-9_]{1,79}|[A-Za-z_]\w{0,79})",re.ASCII)
 COLLECTOR_CODE = re.compile(r"collector\.[a-z][a-z0-9_]{1,79}",re.ASCII)
 STOP_CODE = re.compile(r"[a-z][a-z0-9_]{1,79}",re.ASCII)
 STACK_FRAME = re.compile(r"[A-Za-z0-9_.<>-]{1,100}:\d{1,8} in [A-Za-z0-9_.<>-]{1,100}")
@@ -130,6 +131,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     blocker = None
     completion = []
     reviews = []
+    review_errors = []
     usage = _usage(state.get("model_calls",[])) if "model_calls" in state else None
     if task_dir:
         db = Path(task_dir)/"task.sqlite3"
@@ -172,7 +174,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                             entry["reason_code"] = data["reason"]
                         completion.append(entry)
                         events.append(dict(seq=seq,time_ns=ns,kind=kind,**entry))
-                    if kind in {"started","activity","review","finished","work","page"}:
+                    if kind in {"started","activity","review","review_error","finished","work","page"}:
                         entry = dict(seq=seq,time_ns=ns,kind=kind)
                         entry.update({k:data[k] for k in COUNTS if type(data.get(k)) is int})
                         entry.update({k:data[k] for k, allowed in (
@@ -182,14 +184,22 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                                        "validation_retry","validation_recovery","preview_backfill","preview_missing","preview_backfill_failed","preview_capture_retry"}),
                             ("decision",{"通过","不通过"}),("reason",RESULTS))
                                       if isinstance(data.get(k),str) and data[k] in allowed})
-                        if kind=="review":
-                            entry["reason"] = _share_text(data.get("reason",""))
+                        if kind in ("review","review_error"):
+                            entry.update({k:data[k] for k in ("capture_id","review_version","attempt")
+                                          if type(data.get(k)) is int})
+                            if isinstance(data.get("error"),str) and REVIEW_CODE.fullmatch(data["error"]):
+                                entry.update(error=data["error"],exhausted=data.get("exhausted") is True)
+                                codes.add(data["error"])
                             cap = conn.execute("SELECT source,metadata FROM captures WHERE id=?",
                                                (data.get("capture_id"),)).fetchone()
                             if cap:
                                 entry["title"] = _share_text(json.loads(cap[1]).get("title",""))
                                 entry["source"] = _share_text(_share_url(cap[0]))
-                            reviews.append(entry)
+                            if kind=="review":
+                                entry["reason"] = _share_text(data.get("reason",""))
+                                reviews.append(entry)
+                            else:
+                                review_errors.append(entry)
                         if entry.get("action")=="detail_skipped":
                             entry["diagnostic_codes"] = DIAGNOSTIC_CODES.findall(redact(data.get("reason","")))
                         if entry.get("action") in ("validation_retry","validation_recovery"):
@@ -223,7 +233,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     if reason=="failed" and not failure:
         failure = dict(type="WorkerExitWithoutException" if exit_code else "FailureWithoutException",
                        stage=None,stack=[],chain=[])
-    diagnostic = dict(codes=sorted(codes),failure=failure)
+    diagnostic = dict(codes=sorted(codes),failure=failure,review_errors=review_errors)
     summary = dict(schema=1, run_id=run_id, task_id=state.get("task_id") or None,
                    created_at=datetime.now(timezone.utc).isoformat(), backend=backend,
                    phase=state["phase"], reason=reason, worker_exit=exit_code,
@@ -233,7 +243,9 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     # Build a passive HTML summary. The original report may embed private
     # images or unrecognized personal information, so never copy it wholesale.
     body = html.escape(json.dumps(summary,ensure_ascii=False,indent=2))
-    table = "".join("<li>" + html.escape(" · ".join(str(r.get(k,"")) for k in ("title","decision","reason","source"))) + "</li>" for r in reviews)
+    table = "".join("<li>" + html.escape(" · ".join(filter(None,(
+        r.get("title",""), r.get("decision","审核异常"), r.get("reason") or r.get("error",""),
+        r.get("source",""))))) + "</li>" for r in reviews)
     view = ('<!doctype html><meta charset="utf-8">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">'
             f'<title>MediaScout 测试报告</title><h1>MediaScout 测试报告</h1><pre>{body}</pre><h2>作品审核</h2><ul>{table}</ul>')

@@ -28,6 +28,7 @@ def setup(root,mode):
 
     injected = 0
     visits = {}
+    review_visits = {}
 
     def record(endpoint,req):
         nonlocal injected
@@ -38,8 +39,12 @@ def setup(root,mode):
         if "仅规划本次采集" in text:
             result=dict(platforms=["gallery.invalid"],queries=["作品"],exclude=[],fields=[],
                         media=["image"],full_video=False,skill=None)
+        elif "当前是审核技术故障重规划" in text:
+            result = dict(section="head",priority="text")
         elif "材料：" in text:
             assert "作者公开说明" in text and isinstance(content,list)
+            if mode=="offline-detail" and '/a/a06.html' in text:
+                return c11.c05.response(req,dict(decision="不确定",reason="测试无法判定"),len(text))
             if len(content)==1:
                 assert mode=="offline-detail"
                 system = "\n".join(m["content"] for m in messages if m["role"]=="system")
@@ -50,6 +55,14 @@ def setup(root,mode):
                     result = dict(decision="不通过",reason="已补图仍无可用画面",evidence_note="")
                 return c11.c05.response(req,result,len(text))
             result=dict(decision="通过",reason="有公开说明",evidence_note="")
+            if mode=="offline-detail" and '/a/a07.html' in text:
+                result = dict(decision=" 通过 ",reason="作品附有公开说明。"*12,analysis="额外字段")
+            if mode=="offline-detail" and '/a/a08.html' in text:
+                review_visits["a08"] = review_visits.get("a08",0)+1
+                if review_visits["a08"]==1:
+                    result = dict(decision="通过",reason="")
+                else:
+                    assert "reviewer.invalid_reason" in messages[0]["content"]
         else:
             view=json.loads(text.splitlines()[-1])
             objects=view["objects"]
@@ -202,13 +215,13 @@ def run(backend,mode):
             time.sleep(.1)
         assert s["phase"]=="finished" and s["message"]=="budget", str(s.get("diagnostic",s["message"]))[:1200]
         expected_count = 14 if mode=="offline-detail" else 15
-        assert s["used"]==15 and s["reviewed"]==expected_count and s["passed"]==expected_count-(mode=="offline-detail")
+        assert s["used"]==15 and s["reviewed"]==expected_count and s["passed"]==expected_count-2*(mode=="offline-detail")
         folder=root/s["task_id"]
         html=(folder/"final.html").read_text()
         assert html==(folder/"live.html").read_text()
         assert html.count("<article>")==s["passed"]
-        assert html.count("data:image/png;base64,")==expected_count-(mode=="offline-detail")
-        assert all(BASE+f"a/a{i:02}.html" in html for i in range(1,16) if i not in (4,5) or mode!="offline-detail")
+        assert html.count("data:image/png;base64,")==s["passed"]
+        assert all(BASE+f"a/a{i:02}.html" in html for i in range(1,16) if i not in (4,5,6) or mode!="offline-detail")
         ops=json.loads((folder/"operations.json").read_text())
         assert set(ops)=={backend}
         cmds={item["command"] for item in ops[backend]}
@@ -245,6 +258,18 @@ def run(backend,mode):
                     "first_missing","first_missing","recovered","still_missing"]
                 assert all(not e["drift"] for e in decisions)
                 assert sum(e["kind"]=="review" for e in events)==expected_count
+                diagnostics = json.loads(z.read("logs/diagnostics.json"))
+                errors = diagnostics["review_errors"]
+                exhausted = [e for e in errors if e["source"].endswith("/a06.html")]
+                assert [e["attempt"] for e in exhausted]==[1,2,3]
+                assert all(e["error"]=="reviewer.invalid_decision" for e in exhausted)
+                assert exhausted[-1]["exhausted"] and exhausted[-1]["title"]
+                recovered, = [e for e in errors if e["source"].endswith("/a08.html")]
+                assert recovered["error"]=="reviewer.invalid_reason" and recovered["attempt"]==1
+                assert b"reviewer.invalid_decision" in z.read("html/final.html")
+                final_failure, = [e for e in events if e["kind"]=="review" and e.get("exhausted")]
+                assert final_failure["error"]=="reviewer.invalid_decision"
+
                 for action in ("validation_retry","validation_recovery"):
                     assert any(e.get("action")==action and
                                e.get("diagnostic_codes")==["collector.invalid_browser_action"] for e in events)
