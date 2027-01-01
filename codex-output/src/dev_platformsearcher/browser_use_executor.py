@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import base64
 import json
+import logging
 import os
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -15,6 +16,21 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+
+async def _cleanup_driver_temp(tmp):
+    if tmp is None:
+        return
+    for attempt in range(3):
+        try:
+            tmp.cleanup()
+            return
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            if attempt < 2:
+                await asyncio.sleep(.1 * (attempt + 1))
+    logging.getLogger(__name__).warning("browser_use_temp_cleanup_permission_denied")
 
 
 class BrowserUseError(RuntimeError):
@@ -188,8 +204,7 @@ class BrowserUseExecutor:
                 if proc.returncode and not exc[0]:
                     raise BrowserUseError("driver_shutdown_failed")
         finally:
-            if self._tmp:
-                self._tmp.cleanup()
+            await _cleanup_driver_temp(self._tmp)
 
     async def _exchange(self, line):
         p = self._process
@@ -253,8 +268,7 @@ class BrowserUseExecutor:
                         pass
                 await asyncio.wait_for(proc.wait(),10)
         finally:
-            if tmp:
-                tmp.cleanup()
+            await _cleanup_driver_temp(tmp)
 
     async def _step(self, tab, action, expected, url=None, **fields):
         for attempt in range(2):

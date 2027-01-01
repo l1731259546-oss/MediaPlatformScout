@@ -52,6 +52,7 @@ console.log(JSON.stringify(data));
 
 
 async def run():
+    from dev_platformsearcher import browser_use_executor
     from dev_platformsearcher.browser_use_executor import BrowserUseExecutor, DetailCommunicationError
     from dev_platformsearcher.task_state import WorkKey
     store = SimpleNamespace(captures=lambda key:[],save=Mock(return_value="saved"),
@@ -66,6 +67,12 @@ async def run():
         raise AssertionError("item failure was not classified")
     store.save.assert_not_called()
     assert await executor.detail(WorkKey("example.invalid","2"),URL,lambda _: {})=="saved"
+    executor._tmp = SimpleNamespace(cleanup=Mock(side_effect=PermissionError("synthetic Windows lock")))
+    with patch.object(browser_use_executor.sys,"platform","win32"),patch("asyncio.sleep",AsyncMock()),patch(
+            "dev_platformsearcher.browser_use_executor.logging.getLogger") as log:
+        await executor.__aexit__(None,None,None)
+    assert executor._tmp.cleanup.call_count==3
+    log.return_value.warning.assert_called_once_with("browser_use_temp_cleanup_permission_denied")
     data=dom()
     assert permitted(URL,("https","example.invalid"))
     for url in ["https://outside.invalid","javascript:alert(1)","https://a:b@example.invalid"]:
