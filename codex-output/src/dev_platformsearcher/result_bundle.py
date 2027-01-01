@@ -25,6 +25,7 @@ DIAGNOSTIC_CODES = re.compile(
 
 
 ERROR_TYPE = re.compile(r"[A-Za-z_]\w{0,79}",re.ASCII)
+COLLECTOR_CODE = re.compile(r"collector\.[a-z][a-z0-9_]{1,79}",re.ASCII)
 STOP_CODE = re.compile(r"[a-z][a-z0-9_]{1,79}",re.ASCII)
 STACK_FRAME = re.compile(r"[A-Za-z0-9_.<>-]{1,100}:\d{1,8} in [A-Za-z0-9_.<>-]{1,100}")
 STAGES = {"Collector · 获取列表","Collector · 提取详情","Collector · 页面观察与判断",
@@ -90,11 +91,17 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                         entry.update({k:data[k] for k, allowed in (
                             ("role",{"collector","reviewer","orchestrator"}),
                             ("action",{"WAITING_FOR_USER","exploring","collecting","reviewing",
-                                       "planning","dispatching","stopped","restricted","blocked","detail_skipped"}),
+                                       "planning","dispatching","stopped","restricted","blocked","detail_skipped",
+                                       "validation_retry","validation_recovery"}),
                             ("decision",{"通过","不通过"}),("reason",RESULTS))
                                       if isinstance(data.get(k),str) and data[k] in allowed})
                         if entry.get("action")=="detail_skipped":
                             entry["diagnostic_codes"] = DIAGNOSTIC_CODES.findall(redact(data.get("reason","")))
+                        if entry.get("action") in ("validation_retry","validation_recovery"):
+                            code = data.get("diagnostic_code")
+                            if isinstance(code,str) and COLLECTOR_CODE.fullmatch(code):
+                                entry["diagnostic_codes"] = [code]
+                                codes.add(code)
                         events.append(entry)
         except (sqlite3.Error, ValueError):
             codes.add("event_log_unavailable")
@@ -129,12 +136,12 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                 markdown += f"\n阶段：{failure['stage']}\n"
             if "http_status" in failure:
                 markdown += f"\nHTTP 状态：{failure['http_status']}\n"
-            if codes:
-                markdown += "\n诊断代码：" + ", ".join(sorted(codes)) + "\n"
             if failure["stack"]:
                 markdown += "\n```text\n" + "\n".join(failure["stack"]) + "\n```\n"
             else:
                 markdown += "\n没有收到可导出的异常堆栈。\n"
+        if codes:
+            markdown += "\n诊断代码：" + ", ".join(sorted(codes)) + "\n"
         out.writestr("summary.md",markdown)
         out.writestr("html/final.html" if final_exists else "html/partial.html", view)
         out.writestr("logs/events.jsonl", "".join(json.dumps(e,ensure_ascii=False)+"\n" for e in events))

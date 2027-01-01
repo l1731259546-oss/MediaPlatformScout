@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from dev_platformsearcher.browser_collection import BrowserFeed, permitted, ref
 from dev_platformsearcher.browser_operations import OBSERVE, CapabilityError, button, observation
@@ -81,7 +81,7 @@ async def run():
         raise AssertionError("stale click")
     task=SimpleNamespace(visited=lambda:[],progress=lambda:SimpleNamespace(requirement=SimpleNamespace(version=1)))
     owner=SimpleNamespace(plan=SimpleNamespace(collector_instruction=lambda _: "read"))
-    service=SimpleNamespace(task=task,exploration=owner,stopping=False,browser=SimpleNamespace(config=SimpleNamespace(max_tabs=2)))
+    service=SimpleNamespace(task=task,exploration=owner,stopping=False,_activity=Mock(),browser=SimpleNamespace(config=SimpleNamespace(max_tabs=2)))
     driver=SimpleNamespace(feed=AsyncMock(return_value=data),observe=AsyncMock(return_value=data),
                            operate=AsyncMock(return_value=data))
     feed=BrowserFeed(service,driver,lambda:driver,"example.invalid",URL)
@@ -132,6 +132,16 @@ async def run():
         assert list(retry.await_args.args[3]["objects"]) == [0]
         assert retry.await_args.args[3]["allowed_refs"] == dict(works=[0],next=[0],more=[])
         driver.operate.assert_not_called()
+    parse_error = ResponseError("collector","malformed_json_object")
+    broken = AsyncMock(side_effect=[parse_error,parse_error,dict(works=[0],action="end",target=None)])
+    recovering = BrowserFeed(service,driver,lambda:driver,"example.invalid",URL)
+    driver.observe.return_value = sparse
+    with patch("asyncio.sleep",AsyncMock()),patch("dev_platformsearcher.browser_collection.ask",broken):
+        assert len(await recovering.fetch("x"))==1
+    assert broken.await_count==3
+    service._activity.assert_any_call("collector","validation_recovery",
+                                      diagnostic_code="collector.malformed_json_object")
+    driver.operate.assert_not_called()
     rejected = AsyncMock(return_value=dict(works=[99],action="next",target=99))
     driver.observe.return_value = sparse
     retry_feed = BrowserFeed(service,driver,lambda:driver,"example.invalid",URL)

@@ -75,24 +75,22 @@ async def ask(owner, instruction, prompt, data):
     return response_object(result["messages"][-1],"collector")
 
 
-async def checked_answer(owner, instruction, prompt, data, validate, check, allowed):
+async def checked_answer(owner, instruction, prompt, data, validate, check, allowed, report):
     data = dict(data,allowed_refs=allowed)
     for attempt in range(2):
         check()
-        answer = await ask(owner,instruction,prompt,data)
-        check()
+        answer = {}
         try:
+            answer = await ask(owner,instruction,prompt,data)
+            check()
             return validate(answer)
         except ResponseError as exc:
-            if exc.code not in ("collector.invalid_observation_reference",
-                                            "collector.invalid_reference_list"):
-                raise
+            check()
+            report("validation_recovery" if attempt else "validation_retry", exc.code)
             if attempt:
                 return validate(answer,recover=True)
-            prompt += ("\n上次引用无效。请重新输出完整 JSON。仅使用本次观察中的编号，"
-                       "不要使用列表位置或网址。各字段允许的编号："
-                       + json.dumps(allowed,ensure_ascii=False)
-                       + "。无合适项时，数组用 []，可空字段用 null。")
+            prompt += ("\n上次引用无效或回复结构不合规（"+exc.code+"）。请重新输出完整 JSON。"
+                       "按原要求填写动作，仅引用各字段允许的当前编号。")
 
 
 class BrowserFeed:
@@ -135,6 +133,9 @@ class BrowserFeed:
         if view.get("loginOnly") and not view["modal"] and view["busy"]:
             return view
         return WaitingForUser("登录表单或弹窗挡住了可见内容，请人工确认后继续")
+
+    def report_validation(self, action, code):
+        self.service._activity("collector",action,diagnostic_code=code)
 
     def check(self):
         progress = self.service.task.progress()
@@ -232,18 +233,22 @@ class BrowserFeed:
                 target = obj.get("target")
                 if action=="more":
                     target = ref(target,button_refs)
-                    button(nodes[indices[target]],False)
+                    try:
+                        button(nodes[indices[target]],False)
+                    except CapabilityError:
+                        raise ResponseError("collector","unsafe_navigation_button") from None
                 elif action=="next":
                     target = ref(target,link_refs)
                     if target in chosen:
-                        raise CapabilityError("navigation_selected_as_work")
+                        raise ResponseError("collector","navigation_selected_as_work")
                 elif action not in ("scroll","wait","end","human") or target is not None:
                     raise ResponseError("collector","invalid_browser_action")
                 return [indices[i] for i in chosen],action,None if target is None else indices[target],False
 
             chosen,action,target,recovered = await checked_answer(
                 owner,instruction,LIST,inputs,validate,self.check,
-                dict(works=sorted(work_refs),next=sorted(link_refs),more=sorted(button_refs)))
+                dict(works=sorted(work_refs),next=sorted(link_refs),more=sorted(button_refs)),
+                self.report_validation)
             if not chosen and action in ("end","scroll","wait") and data["bottom"] and not data["busy"]:
                 next_links = [i for i in links if "next" in nodes[i].get("rel","").split()]
                 if len(next_links)==1:
@@ -334,7 +339,8 @@ class BrowserFeed:
 
             metadata, media_refs, recovered = await checked_answer(
                 self.service.exploration,instruction,DETAIL,data,validate,self.check,
-                dict(title=list(texts),author=list(texts),description=list(texts),media=list(data["objects"])))
+                dict(title=list(texts),author=list(texts),description=list(texts),media=list(data["objects"])),
+                self.report_validation)
             media = []
             missing = ["部分详情引用无法确认"] if recovered else []
             for i in media_refs:

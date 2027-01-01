@@ -26,7 +26,10 @@ def setup(root,mode):
     c11.BASE=BASE
     c11.setup(root,"offline" if mode=="offline-detail" else mode,"A",False,benchmark=False)
 
+    injected = 0
+
     def record(endpoint,req):
+        nonlocal injected
         assert not endpoint.live
         content=json.loads(req.content)["messages"][-1]["content"]
         text=content[0]["text"] if isinstance(content,list) else content
@@ -47,6 +50,9 @@ def setup(root,mode):
                 more=next((int(i) for i,n in objects.items() if n["name"]=="Load more"),None)
                 result=dict(works=works,action="more" if more is not None else
                             "end" if view["bottom"] else "scroll",target=more)
+                if mode=="offline-detail" and more is None and works and injected<2:
+                    result["action"] = "invalid_action"
+                    injected += 1
         return c11.c05.response(req,result,len(text))
 
     c11.Endpoint.record=record
@@ -163,6 +169,10 @@ def run(backend,mode):
             bundle = export_result(root/"bundles",folder,s,backend,0)
             with ZipFile(bundle/"result.zip") as z:
                 events = [json.loads(line) for line in z.read("logs/events.jsonl").splitlines()]
+                for action in ("validation_retry","validation_recovery"):
+                    assert any(e.get("action")==action and
+                               e.get("diagnostic_codes")==["collector.invalid_browser_action"] for e in events)
+                assert "collector.invalid_browser_action" in z.read("summary.md").decode()
                 skipped, = [e for e in events if e.get("action")=="detail_skipped"]
                 assert skipped["diagnostic_codes"]==["driver_command_timeout"]
                 assert BASE+"a/a05.html" not in html
