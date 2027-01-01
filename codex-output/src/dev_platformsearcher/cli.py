@@ -136,6 +136,7 @@ def _build_service(args, task, cfg, calls, progress=None):
     if getattr(args,"browser_url",None):
         from .browser_session import AccessRestricted, NavigationTimeout, NavigationTLSFailure
         from .browser_operations import CapabilityError
+        from .diagnostics import error_detail
         class BrowserService(Intervention):
             async def _plan(self,*a,**kw):
                 self.exploration = await super()._plan(*a,**kw)
@@ -144,12 +145,13 @@ def _build_service(args, task, cfg, calls, progress=None):
             async def _collect(self,*a,**kw):
                 try:
                     return await super()._collect(*a,**kw)
-                except AccessRestricted as exc:
-                    self._activity("collector","restricted",platform=args.platform[0],reason=str(exc))
-                    return "access_restricted"
-                except (NavigationTimeout, NavigationTLSFailure, CapabilityError) as exc:
-                    self._activity("collector","blocked",reason=str(exc))
-                    return "navigation_blocked"
+                except (AccessRestricted, NavigationTimeout, NavigationTLSFailure, CapabilityError) as exc:
+                    restricted = isinstance(exc,AccessRestricted)
+                    failure = error_detail(exc)
+                    self._activity("collector","restricted" if restricted else "blocked",
+                                   diagnostic_code=getattr(exc,"code",str(exc)),
+                                   http_status=getattr(exc,"http_status",None), **failure)
+                    return "access_restricted" if restricted else "navigation_blocked"
                 except InterruptedError:
                     if not self.stopping:
                         raise

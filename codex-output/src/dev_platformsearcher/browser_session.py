@@ -32,6 +32,10 @@ class Access(StrEnum):
 class NavigationTimeout(TimeoutError):
     """Safe phase label, without the request URL or proxy credentials."""
 
+    def __init__(self, code, *, http_status=None):
+        super().__init__(code)
+        self.code, self.http_status = code,http_status
+
 
 class NavigationTLSFailure(RuntimeError):
     """The browser rejected the TLS connection."""
@@ -39,6 +43,10 @@ class NavigationTLSFailure(RuntimeError):
 
 class AccessRestricted(RuntimeError):
     """The caller must stop this platform, including any alternative executor."""
+
+    def __init__(self, message, *, code="access_restricted", http_status=None):
+        super().__init__(message)
+        self.code, self.http_status = code,http_status
 
 
 def _profile(path: Path) -> Path:
@@ -258,7 +266,7 @@ class BrowserSession:
                 extra = Access(await self._probe(page))
                 if access == Access.READY or extra == Access.RESTRICTED:
                     access = extra
-                    if extra == Access.WAITING_FOR_USER:
+                    if extra in (Access.WAITING_FOR_USER,Access.RESTRICTED):
                         cause = "access_probe"
             if status == 401 and access == Access.READY:
                 access = Access.WAITING_FOR_USER
@@ -266,7 +274,9 @@ class BrowserSession:
         if access == Access.RESTRICTED:
             self._waiting = None
             self._restricted.add(key)
-            raise AccessRestricted(f"{key} 已限制访问，停止该平台采集（{f'http_{status}' if status in (403, 429, 451) else cause}）")
+            code = f"http_{status}" if status in (403, 429, 451) else cause
+            raise AccessRestricted(f"{key} 已限制访问，停止该平台采集（{code}）",
+                                   code=code,http_status=status)
         if access == Access.WAITING_FOR_USER:
             notice = WaitingForUser(f"{key} 需要登录或人工验证，请在专属浏览器处理后通知继续（{cause}）")
             self._waiting = (key, slot, notice)
@@ -337,7 +347,7 @@ class BrowserSession:
                         !!document.querySelector('main a[href], [role=main] a[href], input[type="password"]')""",
                     polling=200, timeout=25000)
             except PlaywrightTimeout:
-                raise NavigationTimeout("document_readiness") from None
+                raise NavigationTimeout("document_readiness",http_status=response.status if response else None) from None
             return response
 
         result = await self.perform(platform, tab, open_page)

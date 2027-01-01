@@ -25,6 +25,7 @@ DIAGNOSTIC_CODES = re.compile(
 
 
 ERROR_TYPE = re.compile(r"[A-Za-z_]\w{0,79}",re.ASCII)
+STOP_CODE = re.compile(r"[a-z][a-z0-9_]{1,79}",re.ASCII)
 STACK_FRAME = re.compile(r"[A-Za-z0-9_.<>-]{1,100}:\d{1,8} in [A-Za-z0-9_.<>-]{1,100}")
 STAGES = {"Collector · 获取列表","Collector · 提取详情","Collector · 页面观察与判断",
           "Collector · 浏览器操作能力","Collector · Browser Use 调度","Collector · 页面导航",
@@ -56,6 +57,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     events = []
     codes = set()
     failure = safe_failure(state.get("failure_detail",{}))
+    blocker = None
     if task_dir:
         db = Path(task_dir)/"task.sqlite3"
         try:
@@ -68,6 +70,16 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                     # page content, arbitrary PII or paths which regex cannot sanitize.
                     for field in ("error_message","reason"):
                         codes.update(DIAGNOSTIC_CODES.findall(redact(data.get(field,""))))
+                    if kind=="activity" and data.get("action") in ("blocked","restricted"):
+                        blocker = safe_failure(data)
+                        if blocker:
+                            code,status = data.get("diagnostic_code"),data.get("http_status")
+                            if isinstance(code,str) and STOP_CODE.fullmatch(code):
+                                blocker["code"] = code
+                                codes.add(code)
+                            if type(status) is int and 100<=status<=599:
+                                blocker["http_status"] = status
+                                codes.add(f"http_{status}")
                     if kind=="finished":
                         saved = safe_failure(data)
                         if saved and (not failure or saved["stack"]):
@@ -87,6 +99,8 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
         except (sqlite3.Error, ValueError):
             codes.add("event_log_unavailable")
     codes.update(DIAGNOSTIC_CODES.findall(redact(state.get("diagnostic",""))))
+    if reason in ("navigation_blocked","access_restricted"):
+        failure = blocker or failure or dict(type="BlockWithoutDiagnostic",stage=None,stack=[],chain=[])
     if reason=="failed" and not failure:
         failure = dict(type="WorkerExitWithoutException" if exit_code else "FailureWithoutException",
                        stage=None,stack=[],chain=[])
@@ -113,6 +127,8 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
             markdown += f"\n## 失败诊断\n\n异常类型：{failure['type']}\n"
             if failure["stage"]:
                 markdown += f"\n阶段：{failure['stage']}\n"
+            if "http_status" in failure:
+                markdown += f"\nHTTP 状态：{failure['http_status']}\n"
             if codes:
                 markdown += "\n诊断代码：" + ", ".join(sorted(codes)) + "\n"
             if failure["stack"]:
