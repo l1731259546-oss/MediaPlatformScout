@@ -122,9 +122,14 @@ async def browser_pages(args, service, cfg):
         try:
             yield fetch
         finally:
-            if args.dev:
-                evidence = {name:[asdict(o) for o in driver.operations] for name,driver in drivers.items()}
-                (service.task.directory/"operations.json").write_text(json.dumps(evidence,ensure_ascii=False),encoding="utf-8")
+            if args.dev or "opencli" in drivers:
+                evidence = {name:[asdict(o) for o in driver.operations if args.dev or o.error]
+                            for name,driver in drivers.items() if args.dev or name=="opencli"}
+                try:
+                    (service.task.directory/"operations.json").write_text(
+                        json.dumps(evidence,ensure_ascii=False),encoding="utf-8")
+                except OSError as exc:
+                    print("OpenCLI 操作诊断写入失败："+type(exc).__name__,file=sys.stderr)
 
 
 def command(service, line):

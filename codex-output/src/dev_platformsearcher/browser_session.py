@@ -41,6 +41,20 @@ class NavigationTimeout(TimeoutError):
         self.code, self.http_status = code,http_status
 
 
+class NavigationAborted(NavigationTimeout):
+    def __init__(self, actual_url):
+        super().__init__("ERR_ABORTED")
+        self.actual_url = actual_url
+
+
+class DetailFailure(RuntimeError):
+    """An item cannot be read, while the rest of the session may continue."""
+
+    def __init__(self, code, *, actual_url=None):
+        super().__init__(code)
+        self.actual_url = actual_url
+
+
 class NavigationTLSFailure(RuntimeError):
     """The browser rejected the TLS connection."""
 
@@ -339,6 +353,8 @@ class BrowserSession:
             except PlaywrightTimeout:
                 raise NavigationTimeout("document_commit") from None
             except Error as exc:
+                if "net::ERR_ABORTED" in str(exc):
+                    raise NavigationAborted(page.url) from None
                 if "ERR_CERT_" in str(exc) or "ERR_SSL_" in str(exc):
                     raise NavigationTLSFailure("navigation_tls_verification_failed") from None
                 raise

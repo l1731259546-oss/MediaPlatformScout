@@ -88,6 +88,39 @@ async def run():
     executor.observe.assert_not_awaited()
     executor.store.task.enter_detail.assert_not_called()
 
+    from dev_platformsearcher.browser_session import AccessRestricted, DetailFailure, NavigationAborted
+    from dev_platformsearcher.opencli_executor import OpenCLIExecutor
+    opencli = OpenCLIExecutor(executor.session,executor.store,platform="example.invalid",
+                              landing=URL,session_navigation=True)
+    opencli.observe = AsyncMock()
+    matching = "https://example.invalid/works/one/?id=9"
+    page.url = matching
+    aborted = NavigationAborted("about:blank")
+    executor.session.navigate.side_effect = [aborted,200]
+    await opencli.detail(key,requested,lambda view:dict(metadata={}))
+    opencli.observe.assert_awaited_once_with("detail",matching)
+    assert [op.error for op in opencli.operations if op.command=="navigate"]==["ERR_ABORTED",None]
+    executor.store.task.enter_detail.reset_mock()
+    executor.session.navigate.side_effect = [aborted,aborted,200]
+    for expected in ("ERR_ABORTED","detail_redirect_identity_changed"):
+        page.url = "https://example.invalid/works/other/?id=9"
+        try:
+            await opencli.detail(key,requested,lambda view:dict(metadata={}))
+        except DetailFailure as exc:
+            assert str(exc)==expected
+        else:
+            raise AssertionError("bad detail continued")
+    executor.store.task.enter_detail.assert_not_called()
+    executor.session.navigate.reset_mock()
+    executor.session.navigate.side_effect = AccessRestricted("restricted",code="http_429",http_status=429)
+    try:
+        await opencli.detail(key,requested,lambda view:dict(metadata={}))
+    except AccessRestricted:
+        executor.session.navigate.assert_awaited_once()
+    else:
+        raise AssertionError("access restriction swallowed")
+
+
     from dev_platformsearcher import browser_use_executor
     from dev_platformsearcher.browser_use_executor import DetailCommunicationError
     from dev_platformsearcher.task_state import WorkKey

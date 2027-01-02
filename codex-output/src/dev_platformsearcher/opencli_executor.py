@@ -7,12 +7,12 @@ import re
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 from . import runtime
 from .browser_operations import OBSERVE, CapabilityError, button, observation
-from .browser_session import BrowserSession, WaitingForUser
+from .browser_session import BrowserSession, DetailFailure, NavigationAborted, NavigationTimeout, WaitingForUser
 from .task_state import BudgetExhausted, WorkKey
 from .work_store import WorkStore
 
@@ -35,6 +35,28 @@ def _origin(url):
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
         raise ValueError("需要获准的 HTTP(S) 站点")
     return parsed.scheme, parsed.hostname, parsed.port
+
+
+def _detail_url(requested, actual):
+    try:
+        same_origin = _origin(requested)==_origin(actual)
+    except ValueError:
+        same_origin = False
+    if not same_origin:
+        raise DetailFailure("detail_redirect_outside_origin",actual_url=actual)
+    before,after = urlsplit(requested),urlsplit(actual)
+    same_path = (before.path==after.path or
+                 (not before.path.endswith("/") and before.path+"/"==after.path) or
+                 (not after.path.endswith("/") and after.path+"/"==before.path))
+    def business_query(url):
+        values = {}
+        for name,value in parse_qsl(url.query,keep_blank_values=True):
+            if not name.lower().startswith("utm_"):
+                values.setdefault(name,[]).append(value)
+        return values
+    if not same_path or before.fragment!=after.fragment or business_query(before)!=business_query(after):
+        raise DetailFailure("detail_redirect_identity_changed",actual_url=actual)
+    return actual
 
 
 async def _target(page):
@@ -237,6 +259,35 @@ class OpenCLIExecutor:
             raise CapabilityError("unsupported_opencli_action")
         return await self._step(tab,view["url"],action,view,ref)
 
+    async def _navigate(self, tab, url, detail):
+        for attempt in range(2 if detail else 1):
+            start = time.monotonic()
+            error = None
+            try:
+                status = await self.session.navigate(self.platform,tab,url)
+                if not isinstance(status,WaitingForUser) and status not in (200,202):
+                    code = f"navigation_http_{status}"
+                    if detail and (status in (404,410,None) or 500<=status<=599):
+                        raise DetailFailure(code)
+                    raise OpenCLIError(code)
+                return status
+            except NavigationAborted as exc:
+                error = exc.code
+                if not detail:
+                    raise
+                if attempt:
+                    raise DetailFailure(exc.code,actual_url=exc.actual_url) from exc
+            except NavigationTimeout as exc:
+                error = exc.code
+                if detail:
+                    raise DetailFailure(exc.code) from exc
+                raise
+            except Exception as exc:
+                error = str(exc) if isinstance(exc,(DetailFailure,OpenCLIError)) else getattr(exc,"code",type(exc).__name__)
+                raise
+            finally:
+                self.operations.append(Operation("navigate",tab,(time.monotonic()-start)*1000,error,self.requested_skill))
+
     async def _read(self, tab, url, key=None):
         if self._stopped:
             raise OpenCLIError("executor_stopped")
@@ -244,17 +295,27 @@ class OpenCLIExecutor:
             raise ValueError("目标不在已授权站点")
         if self.session_navigation:
             # Commit/content readiness before acquiring any Bridge lease.
-            status = await self.session.navigate(self.platform, tab, url)
+            status = await self._navigate(tab,url,key is not None)
             if isinstance(status, WaitingForUser):
                 return status
-            if status not in (200, 202):
-                raise OpenCLIError(f"navigation_http_{status}")
             async def verify(page):
+                if key is not None:
+                    return _detail_url(url,page.url)
                 if page.url != url:
                     raise OpenCLIError("navigation_unconfirmed")
-            gate = await self.session.perform(self.platform, tab, verify)
+                return url
+            started = time.monotonic()
+            error = None
+            try:
+                gate = await self.session.perform(self.platform, tab, verify)
+            except (DetailFailure,OpenCLIError) as exc:
+                error = str(exc)
+                raise
+            finally:
+                self.operations.append(Operation("verify",tab,(time.monotonic()-started)*1000,error,self.requested_skill))
             if isinstance(gate, WaitingForUser):
                 return gate
+            url = gate
         else:
             # B18 owns creation and the neutral bootstrap. Only OpenCLI opens work URLs.
             seed = self.landing.partition("#")[0] + "#scout-" + uuid4().hex

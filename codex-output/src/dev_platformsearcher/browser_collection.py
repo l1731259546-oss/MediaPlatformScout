@@ -5,7 +5,7 @@ from functools import partial
 from urllib.parse import urlsplit
 
 from .browser_operations import CapabilityError, blank_preview, button
-from .browser_session import UserWaitTimeout, WaitingForUser
+from .browser_session import DetailFailure, UserWaitTimeout, WaitingForUser
 from .collection import BrowserBatch, Listing
 from .task_planning import ResponseError, response_object
 from .task_state import WorkKey
@@ -374,7 +374,7 @@ class BrowserFeed:
         from .browser_use_executor import DetailCommunicationError
         try:
             return await self._resolve(key,url,instruction)
-        except DetailCommunicationError as exc:
+        except (DetailCommunicationError,DetailFailure) as exc:
             self.service._activity("collector","detail_skipped",reason=str(exc),
                                    diagnostic_code=str(exc),source=url,actual_url=exc.actual_url)
             return None
