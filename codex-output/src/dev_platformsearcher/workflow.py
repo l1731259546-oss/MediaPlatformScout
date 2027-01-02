@@ -207,7 +207,8 @@ class Workflow:
             if self.stopping:
                 break
             if page is None:
-                return "source_exhausted"
+                evidence = getattr(self,"completion_evidence",{})
+                return "source_low_relevance" if evidence.get("low_relevance") else "source_exhausted"
             if isinstance(page, WaitingForUser):
                 if not await self.wait_for_user(page):
                     return "user_wait_timeout"

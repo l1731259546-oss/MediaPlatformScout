@@ -60,7 +60,8 @@ class Console:
     def __init__(self, root, source, prefix=CLI, *, backend="opencli", hybrid_first="opencli"):
         self.root = root.resolve()
         self.result_inbox = None
-        self.result_spool = None
+        self.reader = None
+        self.interrupted = False
         self.result_status = ""
         self.prefill_limit = 3
         self.notice = "开始后会按本机配置调用模型。请只使用已授权内容。"
@@ -107,7 +108,7 @@ class Console:
             if meter.limit is not None and meter.used() >= meter.limit:
                 self.state.update(message="model_limit")
                 raise RuntimeError("model_limit")
-        options = {}
+        options = {"start_new_session":True} if sys.platform!="win32" else {}
         if self.startup_timeout or sys.platform=="win32":
             options["env"] = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
             if sys.platform == "win32":
@@ -117,6 +118,7 @@ class Console:
         self.task = None
         self.files = {}
         self.proc = proc
+        self.interrupted = False
         self.state = dict(source=source,phase="starting",task_id="",requirement=text,
                           limit=limit,used=0,version=1,reviews=[],agents={},waiting="",message="")
         if self.startup_timeout:
@@ -126,7 +128,8 @@ class Console:
             timer.daemon = True
             timer.start()
             self.timer = timer
-        threading.Thread(target=self.read,args=(proc,args[1] if args[0]=="--browser-url" else None),daemon=True).start()
+        self.reader = threading.Thread(target=self.read,args=(proc,args[1] if args[0]=="--browser-url" else None))
+        self.reader.start()
 
     def startup(self, stage):
         elapsed = time.monotonic() - self.launched
@@ -214,21 +217,19 @@ class Console:
                 if code or self.state["phase"] not in ("finished","failed"):
                     self.state["phase"] = "failed"
                     self.state["message"] = self.state.get("error") or f"CLI 已退出（{code}），请查看服务终端"
-                bundle_state = dict(self.state,target_url=target_url)
+                if self.interrupted and self.state["phase"]!="finished":
+                    self.state.update(phase="finished",message="terminated")
+                bundle_state = dict(self.state,target_url=target_url,interrupted=self.interrupted)
                 task_dir = self.task.directory if self.task else None
             try:
                 if self.result_inbox is not None:
-                    from .result_bundle import export_result, publish_result, report_screenshot
-                    folder = export_result(self.result_spool or self.result_inbox,task_dir,bundle_state,self.backend,code,
+                    from .result_bundle import export_result, report_screenshot
+                    folder = export_result(self.result_inbox,task_dir,bundle_state,self.backend,code,
                                            screenshot=report_screenshot)
-                    try:
-                        publish_result(folder,self.result_inbox)
-                    except (OSError, ValueError, KeyError, TypeError):
-                        self.result_status = f"待发送 · {folder}"
-                    else:
-                        self.result_status = f"已写入交接目录 · {folder.name}"
-                    print(f"[MediaScout] {self.result_status} · 本地包 {folder}",flush=True)
+                    self.result_status = f"已写入交接目录 · {folder.name}"
+                    print(f"[MediaScout] {self.result_status} · {folder}",flush=True)
             except Exception as exc:
+                self.result_status = f"写入交接目录失败 · {self.result_inbox}"
                 print(f"[MediaScout] 回传包生成失败：{type(exc).__name__}",file=sys.stderr,flush=True)
             finally:
                 with self.lock:
@@ -321,9 +322,11 @@ class Console:
                 raise FileNotFoundError
         return mime or "text/html; charset=utf-8",file.read_bytes()
 
-    def close(self):
+    def close(self, *, interrupted=False):
         with self.lock:
-            proc = self.proc
+            proc, reader = self.proc,self.reader
+            if interrupted and proc and self.state["phase"] not in ("finished","failed"):
+                self.interrupted = True
         if proc:
             try:
                 print("stop",file=proc.stdin,flush=True)
@@ -332,16 +335,10 @@ class Console:
             try:
                 proc.wait(timeout=5 if self.mode=="demo" or self.state["phase"]=="starting" else 30)
             except subprocess.TimeoutExpired:
-                if sys.platform=="win32" and not self.startup_timeout:
-                    try:
-                        import signal
-                        proc.send_signal(signal.CTRL_BREAK_EVENT)
-                        proc.wait(timeout=20)
-                        return
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
                 self.kill_worker(proc)
                 proc.wait()
+        if reader:
+            reader.join()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -440,12 +437,13 @@ def serve(app,port=8765):
     with instance as server:
         server.app = app
         print(f"http://{HOST}:{server.server_port}/",flush=True)
+        interrupted = False
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            pass
+            interrupted = True
         finally:
-            app.close()
+            app.close(interrupted=interrupted)
 
 
 def main(argv=None, *, packaged=False):
@@ -492,16 +490,7 @@ def main(argv=None, *, packaged=False):
     app = Console(args.root,options,backend=args.backend,hybrid_first=args.hybrid_first or "opencli")
     app.prefill, app.prefill_limit = prefill,args.preset_limit
     if args.result_inbox:
-        import hashlib
-        from .result_bundle import retry_pending
         app.result_inbox = args.result_inbox.resolve()
-        key = hashlib.sha256(os.path.normcase(str(app.result_inbox)).encode("utf-8")).hexdigest()
-        app.result_spool = runtime.location("data")/"result-outbox"/key
-        sent,pending = retry_pending(app.result_spool,app.result_inbox)
-        if sent or pending:
-            app.result_status = f"交接目录已就绪 {sent} 份，待发送 {pending} 份"
-            if pending:
-                app.result_status += f" · {app.result_spool}"
     if packaged:
         from .launcher import preflight
         from .quota import Budget
@@ -567,7 +556,7 @@ __TARGET__
 const $=id=>document.getElementById(id);
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text??'';return n};
 const phases={idle:'待开始',starting:'启动中',running:'采集中',finished:'已结束',failed:'任务失败'};
-const words={user_wait_timeout:"等待人工操作超时",model_limit:"模型请求额度已用完",planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限',navigation_blocked:'浏览受阻 · 部分结果'};
+const words={searching:"按需求搜索",source_low_relevance:"候选相关性低，已停止探索",user_wait_timeout:"等待人工操作超时",model_limit:"模型请求额度已用完",planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限',navigation_blocked:'浏览受阻 · 部分结果'};
 const names={'live.html':'实时结果','final.html':'最终交付'};
 let state={},lastFeed='',lastLinks='',pending=false;
 function link(url,text){

@@ -19,7 +19,7 @@ from .diagnostics import _FIELD, _HEADER, _SECRET, redact
 
 COUNTS = ("used", "limit", "pending", "reviewed", "passed", "version")
 RESULTS = {"budget", "source_exhausted", "terminated", "cancelled", "failed",
-           "navigation_blocked", "access_restricted", "model_limit", "user_wait_timeout"}
+           "navigation_blocked", "access_restricted", "model_limit", "user_wait_timeout", "source_low_relevance"}
 DIAGNOSTIC_CODES = re.compile(
     r"\b(?:http_[1-5][0-9]{2}|ERR_[A-Z_]+|document_commit|document_readiness|"
     r"navigation_tls_verification_failed|navigation_http_(?:None|[1-5][0-9]{2})|feed_stalled|pagination_cycle|"
@@ -228,7 +228,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                         entry.update({k:data[k] for k, allowed in (
                             ("role",{"collector","reviewer","orchestrator"}),
                             ("action",{"WAITING_FOR_USER","exploring","collecting","reviewing",
-                                       "planning","dispatching","stopped","restricted","blocked","detail_skipped",
+                                       "planning","dispatching","stopped","restricted","blocked","detail_skipped","searching","low_relevance",
                                        "user_wait_timeout","stale_view_retry","stale_view_exhausted","validation_retry","validation_recovery","preview_backfill","preview_missing","preview_backfill_failed","preview_capture_retry"}),
                             ("decision",{"通过","不通过"}),("reason",RESULTS))
                                       if isinstance(data.get(k),str) and data[k] in allowed})
@@ -249,6 +249,8 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                                     if isinstance(data.get(field),str):
                                         entry[field] = _share_text(data[field])
                                 review_errors.append(entry)
+                        if entry.get("action")=="searching":
+                            entry["source"] = _share_url(data["source"])
                         if entry.get("action")=="detail_skipped":
                             code = data.get("diagnostic_code")
                             entry["diagnostic_codes"] = ([code] if isinstance(code,str) and STOP_CODE.fullmatch(code)
@@ -314,7 +316,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     diagnostic = dict(codes=sorted(codes),failure=failure,review_errors=review_errors,opencli_errors=operations)
     summary = dict(schema=1, run_id=run_id, task_id=state.get("task_id") or None,
                    created_at=datetime.now(timezone.utc).isoformat(), backend=backend,
-                   phase=state["phase"], reason=reason, worker_exit=exit_code,
+                   phase=state["phase"], reason=reason, worker_exit=exit_code, interrupted=state.get("interrupted") is True,
                    counts=counts, local_final_html=final_exists, diagnostics=sorted(codes), failure=failure, completion_reviews=completion,
                    model_usage=usage,
                    target_url=_share_url(state.get("target_url") or state.get("source") or ""),

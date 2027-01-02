@@ -382,7 +382,7 @@ class Intervention(Workflow):
                     if self._pending_change:
                         self._apply()
                         continue
-                    if denied.is_set() or model_limit.is_set() or reason in ("access_restricted","user_wait_timeout"):
+                    if denied.is_set() or model_limit.is_set() or reason in ("access_restricted","user_wait_timeout","source_low_relevance"):
                         break
                     if self._phase_error is not None:
                         recover = getattr(source,"recover_failure",None)

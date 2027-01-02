@@ -257,6 +257,20 @@ async def run():
                 raise AssertionError("silent fallback")
         assert driver.operate.await_count==2
         driver.operate.reset_mock()
+    search_url = "https://example.invalid/search?q=red+castle"
+    landing = dict(data,searches=[dict(action="https://example.invalid/search",field="q")])
+    irrelevant = dict(data,url=search_url,searches=[])
+    search_driver = SimpleNamespace(feed=AsyncMock(side_effect=[landing,irrelevant]),
+                                    operate=AsyncMock(),observe=AsyncMock())
+    search_feed = BrowserFeed(service,search_driver,lambda:search_driver,"example.invalid",URL)
+    decide = AsyncMock(return_value=dict(works=[],action="low_relevance",target=None))
+    with patch("dev_platformsearcher.browser_collection.ask",decide):
+        assert await search_feed.fetch("red castle") is None
+    assert [c.args[0] for c in search_driver.feed.await_args_list]==[URL,search_url]
+    decide.assert_awaited_once()
+    search_driver.operate.assert_not_awaited()
+    assert service.completion_evidence=={"low_relevance":True}
+
     feed.version = 1
     fresh = dict(data,y=data["y"]+20)
     with patch("asyncio.sleep",AsyncMock()):

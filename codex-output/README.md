@@ -221,7 +221,7 @@ $env:MPS_MODEL_LIMIT='unlimited'; $env:MPS_BUDGET_ID='sketchfab-html-unlimited';
 uv run --project .\codex-output --no-sync mediascout web --backend browser-use --result-inbox '<本地云盘同步目录>\ForBotWorkSpace\Muse任务文件\MediaScout\inbox' --preset-target '<获准的列表网址>' --preset-requirement '<本轮采集需求>' --preset-limit 15
 ```
 
-模型额度沿用当前批准的配置。任务结束后，ZIP 和 ready.json 先写入本机 MediaScout 数据目录的 result-outbox，再复制到配置的交接目录。目标目录最后写入 ready.json。复制失败时工作台显示「待发送」和本地路径，可直接发送 ZIP。下次用同一用户数据目录和同一交接路径启动工作台时会自动重试。交接目录中已校验的同一份包会跳过，冲突的完成包保留原样。
+模型额度沿用当前批准的配置。`--result-inbox` 指定结果包的直接输出目录。任务结束后先写 result.zip，再写 ready.json；写入失败在工作台和终端显示错误。按 Ctrl+C 时，工作台先通知任务停止并等待导出，已有的作品和部分结果仍写入指定目录。
 
 阿里云盘使用现有同步机制，云端仅使用 ForBotWorkSpace/Muse任务文件/MediaScout 下的 inbox 和 reports。「已写入交接目录」表示本机复制成功，云端到达以 Muse 读到匹配的 ZIP 为准。未配置同步时可将整个运行目录手动上传，或直接发送 result.zip。
 
@@ -235,3 +235,5 @@ uv run --project .\codex-output --no-sync mediascout web --backend browser-use -
 包内保留目标站地址、各版本需求、作品标题、审核理由、来源链接、原始预览截图和结构化诊断。文本过滤密钥、Cookie、令牌、签名参数及个人路径，保留普通 URL 参数及原有编码。原始预览截图保存在 screenshots/original/，logs/works.json 将截图关联到作品。logs/model_calls.json 只保存角色、次数、Token 和耗时，未报告的 Token 留空。失败时 logs/diagnostics.json 和 summary.md 提供异常类型、可确认的阶段和脱敏堆栈。堆栈仅保留文件名、行号和函数名。若 worker 未发出异常事件且任务事件也无异常记录，报告会注明没有可导出的堆栈。screenshots/report.png 为可选的报告截图，Chromium 无法启动时会在清单中注明。原始预览截图按字节保留，不做像素级擦除；发送前应检查画面是否含账号信息。模型原始输入和账号凭据不进入结果包。
 
 Windows OpenCLI 连接自检可运行 `uv run mediascout doctor --backend opencli`。该命令使用临时专属 profile 启动 Playwright Chromium，检查 Bridge 扩展并绑定空标签，不访问站点、不调用模型。Windows 的 OpenCLI 路径使用 Playwright Chromium 加载未打包扩展，`MPS_CHROMIUM_BIN` 覆盖继续用于 Browser Use。失败时保留 `opencli-connection-stage` 和结果包中的 `opencli_errors`。
+
+真实站提供可识别的同源 GET 搜索表单时，Collector 先按任务搜索词进入结果页，再筛选详情。使用脚本式搜索或不同域名承载搜索的站点，可在目标地址栏直接填已授权的搜索结果 URL。Collector 判断推荐内容明显无关或连续三个不同候选批次均无相关候选时，会保存已有结果并停止探索。

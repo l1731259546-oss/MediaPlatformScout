@@ -126,7 +126,13 @@ OBSERVE = r"""(() => {
    if(text.length>=48)break;
    if(visible(e)&&e.innerText?.trim())text.push(e.innerText.trim().slice(0,400));
  }
- return {url:location.href,snapshot:document.title.slice(0,256),nodes,text,previewEvidence,
+ const searches=[];
+ if(!modal) for(const input of document.querySelectorAll('form input[type=search],form[role=search] input[type=text]')){
+   const f=input.form;
+   if(visible(input)&&input.name&&!input.disabled&&f?.method==='get'&&!f.querySelector('input[type=password]'))
+     searches.push({action:f.action,field:input.name});
+ }
+ return {url:location.href,snapshot:document.title.slice(0,256),nodes,text,previewEvidence,searches,
     modal:!!modal,loginOnly:password&&!publicContent,busy:document.readyState==='loading'||[...scope.querySelectorAll('[aria-busy=true],[role=progressbar]')].some(e=>visible(e)),
     viewport:[innerWidth,innerHeight],y:Math.round(scrollY),
     bottom:scrollY+innerHeight>=document.documentElement.scrollHeight-2};
@@ -144,8 +150,11 @@ def observation(data, url):
                         and type(data.get("loginOnly",False)) is bool
                         and isinstance(data["text"],list) and all(isinstance(t,str) for t in data["text"])
                         and isinstance(data["nodes"],list) and len(data["nodes"])<=160)
-        if not valid:
+        if not valid or not isinstance(data.get("searches",[]),list):
             raise ValueError
+        for form in data.get("searches",[]):
+            if not all(isinstance(form[key],str) for key in ("action","field")):
+                raise ValueError
         for node in data["nodes"]:
             x,y,width,height=node["box"]
             if (not all(type(n) is int for n in node["box"]) or min(x,y)<0 or min(width,height)<=0

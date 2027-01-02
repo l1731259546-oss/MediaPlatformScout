@@ -2,7 +2,7 @@
 import asyncio
 import json
 from functools import partial
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .browser_operations import CapabilityError, blank_preview, button
 from .browser_session import DetailFailure, UserWaitTimeout, WaitingForUser
@@ -14,6 +14,7 @@ from .work_store import MediaInput
 
 LIST = """列表观察。只返回 JSON {"works":[],"action":"scroll","target":null}。
 works 仅选当前 objects 中 link 类型的作品详情，排除广告、账号、菜单、分类、导航和下载。
+优先分析当前需求的搜索结果。排除无关推荐流；若页面明显是无关推荐且没有相关候选，返回 works=[]、action="low_relevance"。
 可能相关但未显示格式或颜色的作品也进入详情核实。works 是编号数组。编号只用 objects 的键，不能用网址、文本或序号猜测。
 action 是处理完本批后的动作。下滚 scroll；有明确下一页链接用 next、加载更多按钮用 more，target 为对应编号。
 加载中用 wait。仅到底且无继续入口时 end。需要人工接管时 human。其他动作 target 必须为 null。
@@ -107,6 +108,9 @@ class BrowserFeed:
         self.version = None
         self.failures = 0
         self.stall_started = None
+        self.search_form = None
+        self.searched = None
+        self.empty_relevance = set()
 
     async def unobstructed(self, tab, view):
         if isinstance(view,WaitingForUser) or not (view["modal"] or view.get("loginOnly")):
@@ -260,6 +264,31 @@ class BrowserFeed:
                 return current
         return current
 
+    async def search(self, view, direction):
+        query = direction.split("\n",1)[0].strip()[:160]
+        stamp = (self.version,query)
+        if not query or self.searched==stamp:
+            return None
+        forms = [form for form in view.get("searches",[]) if permitted(form["action"],self.origin)
+                 and form["field"] and len(form["field"])<=80]
+        if len(forms)==1:
+            self.search_form = forms[0]
+        if not self.search_form:
+            return None
+        action = urlsplit(self.search_form["action"])
+        field = self.search_form["field"]
+        params = [(k,v) for k,v in parse_qsl(action.query,keep_blank_values=True) if k!=field]
+        params.append((field,query))
+        dest = action._replace(query=urlencode(params),fragment="").geturl()
+        self.searched = stamp
+        if dest!=view["url"]:
+            self.check()
+            self.url,self.opened = dest,False
+            self.pages = {dest}
+            self.service._activity("collector","searching",source=dest)
+            return await self.read()
+        return None
+
     async def fetch(self, direction):
         owner = self.service.exploration
         version = self.service.task.progress().requirement.version
@@ -267,6 +296,7 @@ class BrowserFeed:
             self.pending = None
             self.version = version
             self.failures = 0
+            self.empty_relevance.clear()
         if self.pending:
             action,target,view = self.pending
             self.pending = None
@@ -285,6 +315,10 @@ class BrowserFeed:
             data = await self.unobstructed("feed",data)
             if isinstance(data,WaitingForUser):
                 return data
+            searched = await self.search(data,direction)
+            if searched is not None:
+                data = searched
+                continue
             nodes = data["nodes"]
             links = {i for i,n in enumerate(nodes) if n["type"]=="link"
                      and permitted(n["url"],self.origin) and n["url"] not in self.pages|self.seen}
@@ -317,7 +351,7 @@ class BrowserFeed:
                     target = ref(target,link_refs)
                     if target in chosen:
                         raise ResponseError("collector","navigation_selected_as_work")
-                elif action not in ("scroll","wait","end","human") or target is not None:
+                elif action not in ("scroll","wait","end","human","low_relevance") or target is not None:
                     raise ResponseError("collector","invalid_browser_action")
                 return [indices[i] for i in chosen],action,None if target is None else indices[target],False
 
@@ -327,6 +361,16 @@ class BrowserFeed:
                 self.report_validation)
             if action=="human":
                 return WaitingForUser("请确认当前列表可用后继续")
+            if chosen:
+                self.empty_relevance.clear()
+            elif work_refs and not data["busy"] and not recovered:
+                self.empty_relevance.add(frozenset(nodes[indices[i]]["url"] for i in work_refs))
+            if (action=="low_relevance" and not chosen and not data["busy"]) or len(self.empty_relevance)>=3:
+                self.service.completion_evidence = {"low_relevance":True}
+                self.report_validation("low_relevance","source_low_relevance")
+                return None
+            if action=="low_relevance":
+                action = "wait" if data["busy"] else "scroll"
             batch = BrowserBatch()
             for index in chosen:
                 node=nodes[index]

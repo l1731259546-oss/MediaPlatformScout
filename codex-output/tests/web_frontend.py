@@ -138,13 +138,13 @@ def run():
     else:
         app = web.Console(root,["--feed",str(feed)],[sys.executable,"-B",str(Path(__file__).resolve()),"--child"])
     inbox = root/"inbox"
-    inbox.write_text("模拟交接目录不可写",encoding="utf-8")
+
     launch_args = ["--result-inbox",str(inbox),"--preset-target","https://example.invalid/list?a=1&b=2",
                    "--preset-requirement","</textarea> 中文 __TARGET__","--preset-limit","15"]
     with patch.dict(os.environ,MPS_HOME=str(root/"local")),patch.object(web,"serve") as entry:
         web.main(launch_args)
     preset = entry.call_args.args[0]
-    app.result_inbox,app.result_spool = preset.result_inbox,preset.result_spool
+    app.result_inbox = preset.result_inbox
     try:
         server = web.ThreadingHTTPServer((web.HOST,0),web.Handler)
         transport = "tcp-loopback"
@@ -279,27 +279,20 @@ def run():
         s=wait(lambda s:s["waiting"]=="再次确认" and len(s["reviews"])==2)
         assert s["reviews"][0]["decision"]=="通过" and s["used"]==2
         with patch("dev_platformsearcher.result_bundle.report_screenshot",return_value=None):
-            send("stop")
+            app.close(interrupted=True)
             done=wait(lambda s:not s["busy"])
         import hashlib
         import zipfile
-        assert "待发送" in done["result_status"]
-        ready, = app.result_spool.glob("*/ready.json")
-        inbox.unlink()
-        with patch.dict(os.environ,MPS_HOME=str(root/"local")),patch.object(web,"serve") as restart:
-            web.main(launch_args)
-            web.main(launch_args)
-        retried, = inbox.glob("*/ready.json")
-        assert retried.read_bytes()==ready.read_bytes()
-        assert retried.with_name("result.zip").read_bytes()==ready.with_name("result.zip").read_bytes()
-        assert "待发送 0" in restart.call_args.args[0].result_status
+        assert "已写入交接目录" in done["result_status"]
+        assert not (root/"local/data/result-outbox").exists()
+        ready, = inbox.glob("*/ready.json")
         marker = json.loads(ready.read_text("utf-8"))
         archive = ready.with_name("result.zip")
         assert marker["size"]==archive.stat().st_size
         assert marker["sha256"]==hashlib.sha256(archive.read_bytes()).hexdigest()
         with zipfile.ZipFile(archive) as package:
             manifest = json.loads(package.read("manifest.json"))
-            assert manifest["task_id"]==task and manifest["local_final_html"]
+            assert manifest["task_id"]==task and manifest["local_final_html"] and manifest["interrupted"]
             assert manifest["counts"]["used"]==2 and manifest["reason"]=="terminated"
             assert "红色茶杯" in package.read("html/final.html").decode()
             events = [json.loads(line) for line in package.read("logs/events.jsonl").splitlines()]
