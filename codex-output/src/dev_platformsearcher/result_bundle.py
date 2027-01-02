@@ -1,4 +1,4 @@
-"""Export a shareable report using only structured task diagnostics."""
+"""Export task evidence with credentials and personal paths filtered from text."""
 import hashlib
 import html
 import json
@@ -13,7 +13,7 @@ import zipfile
 from contextlib import closing
 from datetime import datetime, timezone
 
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, unquote_plus, urlsplit, urlunsplit
 
 from .diagnostics import _FIELD, _HEADER, _SECRET, redact
 
@@ -57,7 +57,20 @@ _PERSONAL_PATH = re.compile(r"(?i)(?:[a-z]:[\\/](?:Users|Documents and Settings)
 
 
 def _secrets():
-    return [value for key,value in os.environ.items() if value and _SECRET.search(key)]
+    secrets = []
+    for key,value in os.environ.items():
+        if not value or not _SECRET.search(key):
+            continue
+        if key.lower().endswith("proxy"):
+            try:
+                proxy = urlsplit(value)
+                if proxy.username and proxy.password:
+                    secrets.append(unquote(proxy.password))
+            except ValueError:
+                continue
+        elif value.strip().lower() not in {"0","1","true","false","on","off"}:
+            secrets.append(value)
+    return secrets
 
 
 def _share_url(value):
@@ -66,30 +79,42 @@ def _share_url(value):
         if url.scheme not in ("http","https") or not url.hostname:
             return ""
         host = url.netloc.rsplit("@",1)[-1]
-        query = urlencode([(k,v) for k,v in parse_qsl(url.query,keep_blank_values=True)
-                           if not _SENSITIVE_PARAM.search(k) and not any(secret in v for secret in _secrets())])
-        fragment = "" if _SENSITIVE_PARAM.search(url.fragment) else url.fragment
-        return urlunsplit((url.scheme,host,url.path,query,fragment))
+        secrets = _secrets()
+        query = "&".join(part for part in url.query.split("&")
+                         if not _SENSITIVE_PARAM.search(unquote_plus(part.partition("=")[0]))
+                         and not any(secret in unquote_plus(part) for secret in secrets))
+        fragment = "" if _SENSITIVE_PARAM.search(unquote(url.fragment)) else url.fragment
+        path = url.path
+        if any(secret in unquote(path) for secret in secrets):
+            path = "/[redacted]"
+        if any(secret in unquote(fragment) for secret in secrets):
+            fragment = ""
+        return urlunsplit((url.scheme,host,path,query,fragment))
     except ValueError:
         return ""
 
 
-def _share_text(value):
-    text = str(value)
+def _share_text_fragment(text):
     for secret in _secrets():
         text = text.replace(secret,"[redacted]")
     for key in ("USERPROFILE","HOME","LOCALAPPDATA","APPDATA","TEMP","TMP","TMPDIR"):
         path = os.getenv(key)
         if path and len(path)>3:
             text = re.sub(re.escape(path),"[personal-path]",text,flags=re.I)
-    text = re.sub(r"""https?://[^\s<>"']+""",lambda m:_share_url(m[0]),text)
+    text = re.sub(r"""\[personal-path\][^\s<>"'|,;]*""","[personal-path]",text)
     text = _HEADER.sub("[redacted]",text)
     text = re.sub(
         _FIELD.pattern+r"""(?:"[^"]*"|'[^']*'|[^\s,;&}]+)""","[redacted]",text)
     text = re.sub(r"(?i)\b(?:bearer|basic)\s+\S+|\b(?:sk-|lsv2_|ls__|ghp_)[\w.\-]+","[redacted]",text)
     text = re.sub(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+\b","[redacted]",text)
-    text = _PERSONAL_PATH.sub("[personal-path]",text)
+    text = re.sub(_PERSONAL_PATH.pattern+r"""[^\s<>"'|,;]*""","[personal-path]",text)
     return text
+
+
+def _share_text(value):
+    parts = re.split(r"""(https?://[^\s<>"']+)""",str(value),flags=re.I)
+    return "".join(_share_url(part) if i%2 else _share_text_fragment(part)
+                   for i,part in enumerate(parts))
 
 
 def _usage(rows):
@@ -132,11 +157,34 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     completion = []
     reviews = []
     review_errors = []
+    captures = {}
+    raw_images = {}
+    requirements = []
     usage = _usage(state.get("model_calls",[])) if "model_calls" in state else None
     if task_dir:
         db = Path(task_dir)/"task.sqlite3"
         try:
             with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro", uri=True)) as conn:
+                requirements = [{"version":version,"text":_share_text(description)} for version,description
+                                in conn.execute("SELECT version,description FROM requirements ORDER BY version")]
+                for cid,source,metadata in conn.execute("SELECT id,source,metadata FROM captures ORDER BY id"):
+                    captures[cid] = dict(capture_id=cid,title=_share_text(json.loads(metadata).get("title","")),
+                                         source=_share_url(source),screenshots=[])
+                media_dir = Path(task_dir)/"media"
+                if not media_dir.is_symlink() and not media_dir.is_junction():
+                    for cid,ref,mime,size in conn.execute(
+                            """SELECT capture_id,ref,mime,size FROM media
+                               WHERE kind IN ('image','frame','cover') ORDER BY capture_id,position"""):
+                        extension = {"image/png":"png","image/jpeg":"jpg","image/webp":"webp",
+                                     "image/gif":"gif"}.get(mime)
+                        if not extension or not re.fullmatch(r"media/[a-f0-9]{32}",ref):
+                            continue
+                        path = Path(task_dir)/ref
+                        if path.is_symlink() or not path.is_file() or path.stat().st_size!=size:
+                            continue
+                        name = f"screenshots/original/{cid}-{path.name}.{extension}"
+                        captures[cid]["screenshots"].append(name)
+                        raw_images[name] = path
                 for seq, ns, kind, payload in conn.execute(
                     "SELECT seq,time_ns,kind,payload FROM workflow_events ORDER BY seq LIMIT 10000"
                 ):
@@ -190,11 +238,9 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                             if isinstance(data.get("error"),str) and REVIEW_CODE.fullmatch(data["error"]):
                                 entry.update(error=data["error"],exhausted=data.get("exhausted") is True)
                                 codes.add(data["error"])
-                            cap = conn.execute("SELECT source,metadata FROM captures WHERE id=?",
-                                               (data.get("capture_id"),)).fetchone()
+                            cap = captures.get(data.get("capture_id"))
                             if cap:
-                                entry["title"] = _share_text(json.loads(cap[1]).get("title",""))
-                                entry["source"] = _share_text(_share_url(cap[0]))
+                                entry.update(title=cap["title"],source=cap["source"],screenshots=cap["screenshots"])
                             if kind=="review":
                                 entry["reason"] = _share_text(data.get("reason",""))
                                 reviews.append(entry)
@@ -228,7 +274,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                     if kind in ("preview_requested","preview_backfill"):
                         events.append({k:v for k,v in dict(kind=kind,seq=seq,time_ns=ns,
                             capture_id=data.get("capture_id"),outcome=data.get("outcome")).items() if v is not None})
-        except (sqlite3.Error, ValueError):
+        except (sqlite3.Error, ValueError, OSError):
             codes.add("event_log_unavailable")
     codes.update(DIAGNOSTIC_CODES.findall(redact(state.get("diagnostic",""))))
     if reason in ("navigation_blocked","access_restricted"):
@@ -242,13 +288,17 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                    phase=state["phase"], reason=reason, worker_exit=exit_code,
                    counts=counts, local_final_html=final_exists, diagnostics=sorted(codes), failure=failure, completion_reviews=completion,
                    model_usage=usage,
-                   omissions=["原始网页截图、作品图像及模型原始输入留在本机"])
-    # Build a passive HTML summary. The original report may embed private
-    # images or unrecognized personal information, so never copy it wholesale.
+                   target_url=_share_url(state.get("target_url") or state.get("source") or ""),
+                   requirement=_share_text(state["requirement"]) if "requirement" in state else
+                               (requirements[-1]["text"] if requirements else ""),
+                   requirements=requirements, original_screenshots=len(raw_images),
+                   omissions=["模型原始输入和账号凭据留在本机"])
+    # Link original evidence from a passive report.
     body = html.escape(json.dumps(summary,ensure_ascii=False,indent=2))
     table = "".join("<li>" + html.escape(" · ".join(filter(None,(
         r.get("title",""), ("未通过" if r.get("decision")=="不通过" else r.get("decision","审核异常")), r.get("reason") or r.get("error",""),
-        r.get("source",""))))) + "</li>" for r in reviews)
+        r.get("source",""))))) + "".join(
+            f' <a href="../{name}">原始截图</a>' for name in r.get("screenshots",[])) + "</li>" for r in reviews)
     view = ('<!doctype html><meta charset="utf-8">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">'
             f'<title>MediaScout 测试报告</title><h1>MediaScout 测试报告</h1><pre>{body}</pre><h2>作品审核</h2><ul>{table}</ul>')
@@ -282,6 +332,9 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
         out.writestr("html/final.html" if final_exists else "html/partial.html", view)
         out.writestr("logs/events.jsonl", "".join(json.dumps(e,ensure_ascii=False)+"\n" for e in events))
         out.writestr("logs/diagnostics.json", json.dumps(diagnostic,ensure_ascii=False,indent=2))
+        out.writestr("logs/works.json",json.dumps(list(captures.values()),ensure_ascii=False,indent=2))
+        for name,path in raw_images.items():
+            out.write(path,name)
         if image:
             out.writestr("screenshots/report.png",image)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()

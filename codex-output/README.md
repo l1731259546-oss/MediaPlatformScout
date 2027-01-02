@@ -232,4 +232,4 @@ uv run --project .\codex-output --no-sync mediascout web --backend browser-use -
 3. 报告写回对话，并保存到 reports/<run-id>.md。列出本机是否生成最终 HTML、浏览/已审/通过数、模型用量、停止阶段、证据支持的原因、修复建议及仍需 Tang 核对的表现。包里缺少的字段标记为未提供。
 4. 包不完整、校验失败或无法读取时报告缺失项，保留原包以便重传。
 
-包内含作品标题、审核理由、来源链接、结构化诊断和重建的脱敏 HTML。来源保留普通参数，移除凭据、令牌及签名参数。logs/model_calls.json 只保存角色、次数、Token 和耗时，未报告的 Token 留空。失败时 logs/diagnostics.json 和 summary.md 提供异常类型、可确认的阶段和脱敏堆栈。堆栈仅保留文件名、行号和函数名。若 worker 未发出异常事件且任务事件也无异常记录，报告会注明没有可导出的堆栈。截图来自脱敏报告，Chromium 无法启动时会在清单中注明。原始 final.html、作品图、网页截图、模型原始输入和账号凭据保留在本机。
+包内保留目标站地址、各版本需求、作品标题、审核理由、来源链接、原始预览截图和结构化诊断。文本过滤密钥、Cookie、令牌、签名参数及个人路径，保留普通 URL 参数及原有编码。原始预览截图保存在 screenshots/original/，logs/works.json 将截图关联到作品。logs/model_calls.json 只保存角色、次数、Token 和耗时，未报告的 Token 留空。失败时 logs/diagnostics.json 和 summary.md 提供异常类型、可确认的阶段和脱敏堆栈。堆栈仅保留文件名、行号和函数名。若 worker 未发出异常事件且任务事件也无异常记录，报告会注明没有可导出的堆栈。screenshots/report.png 为可选的报告截图，Chromium 无法启动时会在清单中注明。原始预览截图按字节保留，不做像素级擦除；发送前应检查画面是否含账号信息。模型原始输入和账号凭据不进入结果包。

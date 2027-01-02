@@ -307,6 +307,26 @@ def run():
                        and e.get("source")=="https://example.invalid/2?view=detail" for e in events)
             assert all(b"synthetic-private" not in package.read(name) for name in package.namelist())
             assert all("sqlite" not in name for name in package.namelist())
+            assert manifest["requirements"][0]["text"]==c06.V1
+            raw = [name for name in package.namelist() if name.startswith("screenshots/original/")]
+            assert len(raw)==manifest["original_screenshots"] and raw
+            if not DEMO:
+                assert all(package.read(name)==PNG.read_bytes() for name in raw)
+            works = json.loads(package.read("logs/works.json"))
+            assert {name for work in works for name in work["screenshots"]}==set(raw)
+        from dev_platformsearcher.result_bundle import export_result
+        with patch.dict(os.environ, TEST_API_KEY="synthetic-private-env"):
+            target = "https://alice:synthetic-private-user@scout.invalid/home/gallery?q=red%20castle&view=1&token=synthetic-private#works"
+            custom = export_result(root/"direct",None,dict(phase="finished",message="budget",
+                target_url=target,requirement="检查红色城堡 https://scout.invalid/home/gallery?q=red%20castle\n"
+                "Cookie: synthetic-private-cookie\nAPI_KEY=synthetic-private-env C:/Users/synthetic-private-person/file"),
+                "opencli",0)
+            with zipfile.ZipFile(custom/"result.zip") as package:
+                manifest = json.loads(package.read("manifest.json"))
+                assert manifest["target_url"]=="https://scout.invalid/home/gallery?q=red%20castle&view=1#works"
+                assert "检查红色城堡 https://scout.invalid/home/gallery?q=red%20castle" in manifest["requirement"]
+                assert "[redacted]" in manifest["requirement"] and "[personal-path]" in manifest["requirement"]
+                assert not any(b"synthetic-private" in package.read(name) for name in package.namelist())
         assert done["message"]=="terminated" and "final.html" in done["reports"]
         final=request(base+"final.html").decode()
         assert "红色茶杯" in final and "蓝色茶杯" not in final

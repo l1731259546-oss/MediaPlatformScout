@@ -126,7 +126,7 @@ class Console:
             timer.daemon = True
             timer.start()
             self.timer = timer
-        threading.Thread(target=self.read,args=(proc,),daemon=True).start()
+        threading.Thread(target=self.read,args=(proc,args[1] if args[0]=="--browser-url" else None),daemon=True).start()
 
     def startup(self, stage):
         elapsed = time.monotonic() - self.launched
@@ -191,7 +191,7 @@ class Console:
             print(line,file=self.proc.stdin,flush=True)
             self.state["message"] = "等待任务回执…"
 
-    def read(self, proc):
+    def read(self, proc, target_url=None):
         try:
             for line in proc.stdout:
                 if not line.startswith("{"):
@@ -214,7 +214,7 @@ class Console:
                 if code or self.state["phase"] not in ("finished","failed"):
                     self.state["phase"] = "failed"
                     self.state["message"] = self.state.get("error") or f"CLI 已退出（{code}），请查看服务终端"
-                bundle_state = dict(self.state)
+                bundle_state = dict(self.state,target_url=target_url)
                 task_dir = self.task.directory if self.task else None
             try:
                 if self.result_inbox is not None:
