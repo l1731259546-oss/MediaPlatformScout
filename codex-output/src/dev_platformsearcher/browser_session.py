@@ -18,6 +18,10 @@ PROXY_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
                     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
 
 
+class UserWaitTimeout(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class WaitingForUser:
     reason: str

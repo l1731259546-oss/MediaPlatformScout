@@ -160,6 +160,19 @@ class Workflow:
         self._activity("orchestrator", "dispatching")
         return Exploration(self.store, _Dispatch(plan, lambda: self.stopping), self.collector)
 
+    user_wait_seconds = 120
+
+    async def wait_for_user(self, notice: WaitingForUser) -> bool:
+        self._resume.clear()
+        self._activity("collector","WAITING_FOR_USER",reason=notice.reason)
+        with self._span("workflow.wait_user"):
+            try:
+                await asyncio.wait_for(self._resume.wait(),timeout=self.user_wait_seconds)
+            except TimeoutError:
+                self._activity("collector","user_wait_timeout",diagnostic_code="user_wait_timeout")
+                return False
+        return True
+
     async def _collect(self, source, platforms, exclusions):
         exploration = None
         while not self.stopping:
@@ -196,10 +209,8 @@ class Workflow:
             if page is None:
                 return "source_exhausted"
             if isinstance(page, WaitingForUser):
-                self._resume.clear()
-                self._activity("collector", "WAITING_FOR_USER", reason=page.reason)
-                with self._span("workflow.wait_user"):
-                    await self._resume.wait()
+                if not await self.wait_for_user(page):
+                    return "user_wait_timeout"
                 continue
             self._activity("collector", "collecting")
             with self._span("workflow.collect"):

@@ -567,7 +567,7 @@ __TARGET__
 const $=id=>document.getElementById(id);
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text??'';return n};
 const phases={idle:'待开始',starting:'启动中',running:'采集中',finished:'已结束',failed:'任务失败'};
-const words={model_limit:"模型请求额度已用完",planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限',navigation_blocked:'浏览受阻 · 部分结果'};
+const words={user_wait_timeout:"等待人工操作超时",model_limit:"模型请求额度已用完",planning:'规划中',dispatching:'分配采集',exploring:'浏览中',collecting:'收集中',waiting:'等待作品',reviewing:'审核中',WAITING_FOR_USER:'等候人工操作',stopped:'已停止',restricted:'访问受限',budget:'浏览额度已用完',source_exhausted:'列表已浏览完',terminated:'已终止',access_restricted:'访问受限',navigation_blocked:'浏览受阻 · 部分结果'};
 const names={'live.html':'实时结果','final.html':'最终交付'};
 let state={},lastFeed='',lastLinks='',pending=false;
 function link(url,text){

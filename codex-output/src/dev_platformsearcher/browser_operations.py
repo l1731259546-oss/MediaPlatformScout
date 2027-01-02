@@ -75,12 +75,13 @@ OBSERVE = r"""(() => {
  const nodes=[], text=[];
  const name=e=>(e.getAttribute('aria-label')||e.innerText?.trim()||e.title||e.alt||
      e.querySelector('img')?.alt||'').slice(0,240);
- const dialogs=[...document.querySelectorAll('dialog[open],[aria-modal=true],[role=dialog]')].filter(visible);
- const password=[...document.querySelectorAll('input[type="password"]')].some(visible);
+ const dialogs=[...document.querySelectorAll('dialog[open],[aria-modal=true],[role=dialog]')].filter(e=>visible(e));
+ const password=[...document.querySelectorAll('input[type="password"]')].some(e=>visible(e));
  const publicContent=(password || dialogs.length>0) && [...document.querySelectorAll(
    'a[href], img, video, canvas'
  )].some(e=>!e.closest('form,header,nav,footer,aside,[role="dialog"]')&&visible(e));
- const modal=dialogs.find(e=>e.matches(':modal')) || (!publicContent && dialogs[0]);
+ const modal=dialogs.find(e=>e.matches(':modal,[aria-modal=true]')||
+     e.querySelector('input[type="password"]')) || (!publicContent && dialogs[0]);
  const scope=modal||document;
  const add=(type,e,extra={})=>{
    const box=visible(e);
@@ -91,8 +92,12 @@ OBSERVE = r"""(() => {
      add('link',a,{url:a.href,rel:a.rel||''});
  }
  document.querySelectorAll('button,[role="button"]').forEach((b,index)=>{
-   if((!modal||modal.contains(b))&&!b.disabled&&!b.closest('a,[aria-disabled=true]')&&(!b.closest('form')||!!modal&&b.type==='button'))
-     add('button',b,{index});
+   if((!modal||modal.contains(b))&&!b.disabled&&!b.closest('a,[aria-disabled=true]')&&(!(b.form||b.closest('form'))||!!modal&&b.type==='button'))
+     add('button',b,{index,...(modal ? {dismissLabel:[
+       b.getAttribute('aria-label'), b.title, b.querySelector('svg title')?.textContent
+     ].find(Boolean)?.slice(0,240)||'', dismissIcon:[...b.classList].some(token=>
+       /^(?:(?:modal|dialog|popup|btn)[_-]+close|close(?:[_-](?:button|icon|modal|dialog))?)$/i.test(token))
+     } : {})});
  });
  const previewEvidence={total:0,unready:0,not_visible:0,below_viewport:0,below_area:0,limited:0};
  const mediaNodes=[];
@@ -122,7 +127,7 @@ OBSERVE = r"""(() => {
    if(visible(e)&&e.innerText?.trim())text.push(e.innerText.trim().slice(0,400));
  }
  return {url:location.href,snapshot:document.title.slice(0,256),nodes,text,previewEvidence,
-    modal:!!modal,loginOnly:password&&!publicContent,busy:document.readyState==='loading'||[...scope.querySelectorAll('[aria-busy=true],[role=progressbar]')].some(visible),
+    modal:!!modal,loginOnly:password&&!publicContent,busy:document.readyState==='loading'||[...scope.querySelectorAll('[aria-busy=true],[role=progressbar]')].some(e=>visible(e)),
     viewport:[innerWidth,innerHeight],y:Math.round(scrollY),
     bottom:scrollY+innerHeight>=document.documentElement.scrollHeight-2};
 })()"""
@@ -158,9 +163,16 @@ def observation(data, url):
 
 def button(node, modal):
     # A model may only nominate a visible, non-submitting pagination or dismissal button.
-    pattern = (r"close|dismiss|not now|关闭|暂不|×|✕|x" if modal else
-               r"(?:show|view|load) more(?: [\w -]{1,32})?|next(?: page)?|更多|加载更多|显示更多|下一页")
-    if node["type"]!="button" or not re.fullmatch(pattern,node["name"].strip(),re.I):
+    if modal:
+        pattern = r"close(?: (?:this )?(?:dialog|modal|window|popup|pop-up))?|dismiss(?: dialog)?|not now|关闭(?:弹窗|对话框)?|暂不|[×✕✖❌x]"
+        # Keep labels separate so an icon and its accessibility label both work.
+        labels = (node["name"],node.get("dismissLabel",""))
+    else:
+        pattern = r"(?:show|view|load) more(?: [\w -]{1,32})?|next(?: page)?|更多|加载更多|显示更多|下一页"
+        labels = (node["name"],)
+    matched = any(re.fullmatch(pattern,label.strip(),re.I) for label in labels)
+    unlabeled_close = modal and not any(label.strip() for label in labels) and node.get("dismissIcon") is True
+    if node["type"]!="button" or not (matched or unlabeled_close):
         raise CapabilityError("unsafe_button")
 
 

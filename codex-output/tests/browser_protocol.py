@@ -160,13 +160,36 @@ async def run():
         assert driver.operate.await_count==2
         driver.operate.reset_mock()
     feed.version = 1
-    modal = dict(data,modal=True,loginOnly=True,nodes=[dict(type="button",name="Close")])
+    modal = dict(data,modal=True,loginOnly=True,nodes=[
+        dict(type="button",name="Sign in"),dict(type="button",name="",dismissLabel="Close dialog"),
+        dict(type="button",name="×")])
     driver.observe.return_value = data
     with patch("asyncio.sleep",AsyncMock()):
         assert await feed.unobstructed("feed",modal) is data
-        driver.operate.assert_awaited_once_with("feed",modal,"click",0)
+        driver.operate.assert_awaited_once_with("feed",modal,"click",1)
+        driver.observe.return_value = modal
+        driver.operate.reset_mock()
         assert isinstance(await feed.unobstructed("feed",modal),WaitingForUser)
+        assert driver.operate.await_count==2
+        with patch.object(driver,"operate",AsyncMock(side_effect=BrowserUseError("click_failed"))):
+            assert isinstance(await feed.unobstructed("feed",modal),WaitingForUser)
         assert isinstance(await feed.unobstructed("feed",dict(data,loginOnly=True)),WaitingForUser)
+    button(dict(type="button",name="",dismissIcon=True),True)
+    try:
+        button(dict(type="button",name="Sign in",dismissIcon=True),True)
+    except CapabilityError:
+        pass
+    else:
+        raise AssertionError("login submit treated as dismiss")
+    from contextlib import nullcontext
+    from dev_platformsearcher.workflow import Workflow
+    state = SimpleNamespace(_resume=asyncio.Event(),user_wait_seconds=.01,
+                            _activity=Mock(),_span=lambda name:nullcontext())
+    notice = WaitingForUser("login")
+    assert not await Workflow.wait_for_user(state,notice)
+    assert [c.args[1] for c in state._activity.call_args_list]==["WAITING_FOR_USER","user_wait_timeout"]
+    asyncio.get_running_loop().call_soon(state._resume.set)
+    assert await Workflow.wait_for_user(state,notice)
     driver.operate.reset_mock()
     for corrected in (True, False):
         invalid = dict(works=[99],action="scroll",target=None)

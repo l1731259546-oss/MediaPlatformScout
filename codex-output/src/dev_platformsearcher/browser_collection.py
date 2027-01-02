@@ -5,7 +5,7 @@ from functools import partial
 from urllib.parse import urlsplit
 
 from .browser_operations import CapabilityError, blank_preview, button
-from .browser_session import WaitingForUser
+from .browser_session import UserWaitTimeout, WaitingForUser
 from .collection import BrowserBatch, Listing
 from .task_planning import ResponseError, response_object
 from .task_state import WorkKey
@@ -107,31 +107,42 @@ class BrowserFeed:
         self.version = None
         self.failures = 0
         self.stall_started = None
-        self.dismissed = set()
 
     async def unobstructed(self, tab, view):
         if isinstance(view,WaitingForUser) or not (view["modal"] or view.get("loginOnly")):
             return view
-        key = (tab,view["url"])
-        choices = []
-        for i,node in enumerate(view["nodes"]) if view["modal"] else ():
-            try:
-                button(node,True)
-            except CapabilityError:
-                continue
-            choices.append(i)
-        if len(choices)==1 and key not in self.dismissed:
-            self.check()
-            self.dismissed.add(key)
-            result = await self.driver().operate(tab,view,"click",choices[0])
-            if isinstance(result,WaitingForUser):
-                return result
-            await asyncio.sleep(.5)
-            updated = await self.driver().observe(tab,view["url"])
-            if isinstance(updated,WaitingForUser) or (not updated["modal"] and not updated.get("loginOnly") and updated["nodes"]):
-                return updated
-        if view.get("loginOnly") and not view["modal"] and view["busy"]:
-            return view
+        from .browser_use_executor import BrowserUseError
+        from .opencli_executor import OpenCLIError
+
+        try:
+            async with asyncio.timeout(20):
+                for _ in range(2):
+                    if not view["modal"]:
+                        break
+                    for i,node in enumerate(view["nodes"]):
+                        try:
+                            button(node,True)
+                        except CapabilityError:
+                            continue
+                        break
+                    else:
+                        break
+                    self.check()
+                    try:
+                        result = await self.driver().operate(tab,view,"click",i)
+                    except (CapabilityError,BrowserUseError,OpenCLIError) as exc:
+                        if str(exc) not in ("stale_view","stale_reference"):
+                            break
+                    else:
+                        if isinstance(result,WaitingForUser):
+                            return result
+                    await asyncio.sleep(.5)
+                    self.check()
+                    view = await self.driver().observe(tab,view["url"])
+                    if isinstance(view,WaitingForUser) or not (view["modal"] or view.get("loginOnly")):
+                        return view
+        except TimeoutError:
+            return WaitingForUser("关闭弹窗操作超时，请人工确认后继续")
         return WaitingForUser("登录表单或弹窗挡住了可见内容，请人工确认后继续")
 
     def report_validation(self, action, code):
@@ -472,7 +483,6 @@ class BrowserFeed:
             if not isinstance(result,WaitingForUser):
                 return result
             self.service._blocked=result
-            self.service._resume.clear()
-            self.service._activity("collector","WAITING_FOR_USER",reason=result.reason)
-            await self.service._resume.wait()
+            if not await self.service.wait_for_user(result):
+                raise UserWaitTimeout()
             self.check()

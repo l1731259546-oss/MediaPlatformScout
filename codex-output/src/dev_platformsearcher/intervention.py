@@ -10,6 +10,7 @@ from .deduplication import deduplicate
 from .task_planning import ResponseError, response_object
 from .diagnostics import redact
 from .task_state import BudgetExhausted, WorkKey
+from .browser_session import UserWaitTimeout
 from .workflow import Event, PageSource, PreviewRequest, WaitingForUser, Workflow, error_detail
 
 
@@ -245,10 +246,12 @@ class Intervention(Workflow):
                 reason = "budget"
             except BudgetExhausted:
                 reason = "budget"
+            except UserWaitTimeout:
+                reason = "user_wait_timeout"
             except Exception as exc:
                 self._phase_error = exc
                 reason = "failed"
-            if reason!="failed" and not self.task.progress().remaining and not self.stopping:
+            if reason not in ("failed","user_wait_timeout") and not self.task.progress().remaining and not self.stopping:
                 reason = "budget"
             self._activity("collector","stopped",reason="changing" if self._pending_change else reason)
             self._queue.put_nowait(None)
@@ -256,7 +259,8 @@ class Intervention(Workflow):
             with self._span("workflow.wait_reviews"):
                 await consumer
         from .quota import denied, exhausted
-        if not self.stopping and self._preview_backfill and not (denied.is_set() or exhausted.is_set()):
+        if (reason!="user_wait_timeout" and not self.stopping and self._preview_backfill
+                and not (denied.is_set() or exhausted.is_set())):
             if reason=="access_restricted":
                 for entry in self._feedback:
                     if isinstance(entry,PreviewRequest):
@@ -267,6 +271,8 @@ class Intervention(Workflow):
             if not self._queue.empty() and not self.stopping:
                 self._queue.put_nowait(None)
                 await self._review()
+        if reason=="user_wait_timeout":
+            self._blocked = None
         return reason
 
     def _completion_summary(self, reason):
@@ -376,7 +382,7 @@ class Intervention(Workflow):
                     if self._pending_change:
                         self._apply()
                         continue
-                    if denied.is_set() or model_limit.is_set() or reason=="access_restricted":
+                    if denied.is_set() or model_limit.is_set() or reason in ("access_restricted","user_wait_timeout"):
                         break
                     if self._phase_error is not None:
                         recover = getattr(source,"recover_failure",None)

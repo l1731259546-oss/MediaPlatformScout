@@ -19,11 +19,11 @@ from .diagnostics import _FIELD, _HEADER, _SECRET, redact
 
 COUNTS = ("used", "limit", "pending", "reviewed", "passed", "version")
 RESULTS = {"budget", "source_exhausted", "terminated", "cancelled", "failed",
-           "navigation_blocked", "access_restricted", "model_limit"}
+           "navigation_blocked", "access_restricted", "model_limit", "user_wait_timeout"}
 DIAGNOSTIC_CODES = re.compile(
     r"\b(?:http_[1-5][0-9]{2}|ERR_[A-Z_]+|document_commit|document_readiness|"
     r"navigation_tls_verification_failed|navigation_http_(?:None|[1-5][0-9]{2})|feed_stalled|pagination_cycle|"
-    r"collector_no_valid_work_references|invalid_observation_reference|"
+    r"user_wait_timeout|collector_no_valid_work_references|invalid_observation_reference|"
     r"driver_(?:connect|command|shutdown)_timeout|dispatch_timeout_[a-z_]+|driver_disconnected|driver_pipe_closed|invalid_driver_output|IPCResponseTimeout|ConnectionResetError|BrokenPipeError|ConnectionError|TimeoutError)\b")
 
 
@@ -143,7 +143,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                     data = json.loads(payload)
                     # Only retain fixed-format codes. The original text may contain
                     # page content, arbitrary PII or paths which regex cannot sanitize.
-                    for field in ("error_message","reason"):
+                    for field in ("error_message","reason","diagnostic_code"):
                         codes.update(DIAGNOSTIC_CODES.findall(redact(data.get(field,""))))
                     if kind=="activity" and data.get("action") in ("blocked","restricted"):
                         blocker = safe_failure(data)
@@ -181,7 +181,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                             ("role",{"collector","reviewer","orchestrator"}),
                             ("action",{"WAITING_FOR_USER","exploring","collecting","reviewing",
                                        "planning","dispatching","stopped","restricted","blocked","detail_skipped",
-                                       "validation_retry","validation_recovery","preview_backfill","preview_missing","preview_backfill_failed","preview_capture_retry"}),
+                                       "user_wait_timeout","validation_retry","validation_recovery","preview_backfill","preview_missing","preview_backfill_failed","preview_capture_retry"}),
                             ("decision",{"通过","不通过"}),("reason",RESULTS))
                                       if isinstance(data.get(k),str) and data[k] in allowed})
                         if kind in ("review","review_error"):
