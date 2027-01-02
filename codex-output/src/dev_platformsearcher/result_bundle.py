@@ -302,9 +302,10 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                     dict(command=row["command"],tab=row["tab"],code=row["error"],
                          elapsed_ms=row.get("elapsed_ms"), connection_stage=row.get("connection_stage")
                          if row.get("connection_stage") in ("bridge_connect","extension_registration",
-                            "profile_selection","profile_disconnected","daemon_start","daemon_version") else None)
+                            "profile_selection","profile_disconnected","daemon_start","daemon_version",
+                            "extension_load","extension_identity") else None)
                     for row in rows if row.get("command") in {
-                        "navigate","verify","bind","state","eval","open","scroll","click","screenshot","unbind"}
+                        "bridge_preflight","navigate","verify","bind","state","eval","open","scroll","click","screenshot","unbind"}
                     and row.get("tab") in ("feed","detail") and isinstance(row.get("error"),str)
                     and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}",row["error"])]
         except (OSError,ValueError,AttributeError,TypeError):

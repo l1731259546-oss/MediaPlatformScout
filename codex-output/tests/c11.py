@@ -177,6 +177,11 @@ class FakePage:
 class Context:
     def __init__(self,session,site):
         self.session,self.site,self.pages = session,site,[]
+        async def worker_identity(script):
+            assert "opencli_context_id_v1" in script
+            return "fixture1"
+        self.service_workers = [SimpleNamespace(url="chrome-extension://fixture/dist/background.js",
+                                               evaluate=worker_identity)]
     async def new_page(self):
         return FakePage(self)
     async def new_cdp_session(self,p):

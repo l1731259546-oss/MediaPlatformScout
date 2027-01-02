@@ -16,7 +16,8 @@ from . import runtime
 def components(backend):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
-        chromium = runtime.directory("MPS_CHROMIUM_BIN", pw.chromium.executable_path)
+        chromium = (Path(pw.chromium.executable_path) if sys.platform=="win32" and backend!="browser-use"
+                    else runtime.directory("MPS_CHROMIUM_BIN", pw.chromium.executable_path))
     checks = {"display":runtime.desktop_available(),
               "chromium":chromium.is_file() and os.access(chromium,os.X_OK)}
     if backend != "browser-use":
@@ -58,6 +59,25 @@ def preflight(backend):
     return f"模型请求已用 {used}/{budget.limit if budget.limit is not None else '不限'} · LangSmith "+("开启" if cfg.langsmith.tracing else "关闭")
 
 
+async def opencli_connection_check(profile_dir):
+    from .browser_session import BrowserSession
+    from .config import BrowserConfig
+    from .opencli_executor import OpenCLIError, OpenCLIExecutor
+
+    phase = "chromium_launch"
+    try:
+        async with BrowserSession(BrowserConfig(profile_dir,1),extension_dir=runtime.extension()) as session:
+            phase = "bridge_bind"
+            executor = OpenCLIExecutor(session,None,platform="doctor",landing="http://127.0.0.1",
+                                       executable=runtime.opencli())
+            await executor.check_connection()
+    except OpenCLIError as exc:
+        return False,getattr(exc,"connection_stage",None) or str(exc)
+    except Exception as exc:
+        return False,phase+":"+type(exc).__name__
+    return True,"bound"
+
+
 def doctor(args):
     skills = sorted(p.parent.name for p in runtime.skills().glob("*/SKILL.md") if p.is_file())
     checks = {"python":sys.version_info >= (3,12),
@@ -79,7 +99,20 @@ def doctor(args):
     except OSError:
         checks["port"] = False
     if args.backend:
-        checks.update(components(args.backend))
+        browser_checks = components(args.backend)
+        checks.update(browser_checks)
+        if args.backend in ("opencli","hybrid"):
+            required = ("display","chromium","bridge","node","opencli-2.2.0")
+            if all(browser_checks[k] for k in required):
+                import asyncio
+                from tempfile import TemporaryDirectory
+                with TemporaryDirectory(prefix="mediascout-doctor-",ignore_cleanup_errors=True) as directory:
+                    ok,stage = asyncio.run(opencli_connection_check(Path(directory)/"profile"))
+                print("opencli-connection-stage",stage)
+                checks["opencli-connection"] = ok
+            else:
+                print("opencli-connection-stage prerequisites")
+                checks["opencli-connection"] = False
     try:
         dist = distribution("dev-platformsearcher")
         installed = dist.version

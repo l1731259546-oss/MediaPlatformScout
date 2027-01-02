@@ -78,6 +78,11 @@ async def run():
             assert bridge.operations[-1].connection_stage=="extension_registration"
         else:
             raise AssertionError("expected connection failure")
+    bridge.session = SimpleNamespace(_extension=Path("bridge"))
+    worker = SimpleNamespace(url="chrome-extension://fixture/dist/background.js",
+                             evaluate=AsyncMock(return_value="fixture2"))
+    await bridge._select_bridge_profile(SimpleNamespace(context=SimpleNamespace(service_workers=[worker])))
+    assert bridge.profile=="fixture2"
     requested = "https://example.invalid/works/one?id=9&utm_source=fixture"
     key = WorkKey("example.invalid","one")
     executor = object.__new__(BrowserUseExecutor)

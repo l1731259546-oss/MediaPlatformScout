@@ -233,3 +233,5 @@ uv run --project .\codex-output --no-sync mediascout web --backend browser-use -
 4. 包不完整、校验失败或无法读取时报告缺失项，保留原包以便重传。
 
 包内保留目标站地址、各版本需求、作品标题、审核理由、来源链接、原始预览截图和结构化诊断。文本过滤密钥、Cookie、令牌、签名参数及个人路径，保留普通 URL 参数及原有编码。原始预览截图保存在 screenshots/original/，logs/works.json 将截图关联到作品。logs/model_calls.json 只保存角色、次数、Token 和耗时，未报告的 Token 留空。失败时 logs/diagnostics.json 和 summary.md 提供异常类型、可确认的阶段和脱敏堆栈。堆栈仅保留文件名、行号和函数名。若 worker 未发出异常事件且任务事件也无异常记录，报告会注明没有可导出的堆栈。screenshots/report.png 为可选的报告截图，Chromium 无法启动时会在清单中注明。原始预览截图按字节保留，不做像素级擦除；发送前应检查画面是否含账号信息。模型原始输入和账号凭据不进入结果包。
+
+Windows OpenCLI 连接自检可运行 `uv run mediascout doctor --backend opencli`。该命令使用临时专属 profile 启动 Playwright Chromium，检查 Bridge 扩展并绑定空标签，不访问站点、不调用模型。Windows 的 OpenCLI 路径使用 Playwright Chromium 加载未打包扩展，`MPS_CHROMIUM_BIN` 覆盖继续用于 Browser Use。失败时保留 `opencli-connection-stage` 和结果包中的 `opencli_errors`。

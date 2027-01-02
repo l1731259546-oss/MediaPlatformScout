@@ -210,12 +210,51 @@ class OpenCLIExecutor:
             if watching:
                 page.remove_listener("response", record)
 
+    async def _select_bridge_profile(self, page):
+        if self.profile is not None or getattr(self.session,"_extension",None) is None:
+            return
+        from playwright.async_api import Error
+        stage = "extension_load"
+        deadline = time.monotonic()+5
+        while time.monotonic()<deadline:
+            for worker in page.context.service_workers:
+                if not worker.url.startswith("chrome-extension://") or not worker.url.endswith("/dist/background.js"):
+                    continue
+                try:
+                    async with asyncio.timeout(max(.01,deadline-time.monotonic())):
+                        info = await worker.evaluate("""async () => {
+                            const manifest = chrome.runtime.getManifest();
+                            if (manifest.name !== 'OpenCLI' || manifest.version !== '1.0.29') return null;
+                            return (await chrome.storage.local.get('opencli_context_id_v1')).opencli_context_id_v1 || '';
+                        }""")
+                except (Error,TimeoutError):
+                    continue
+                if info is not None:
+                    stage = "extension_identity"
+                    if isinstance(info,str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}",info):
+                        self.profile = info
+                        return
+            await asyncio.sleep(.1)
+        exc = OpenCLIError("BROWSER_CONNECT")
+        exc.connection_stage = stage
+        raise exc
+
+    async def check_connection(self):
+        """Bind the session-owned blank tab without navigating a platform."""
+        return await self._step("feed","about:blank","state")
+
     async def _step(self, tab, expected, command, *args):
         async def operate(page):
             if page.url != expected:
                 raise OpenCLIError("unexpected_page")
             target = await _target(page)
             name = "scout-" + uuid4().hex
+            try:
+                await self._select_bridge_profile(page)
+            except OpenCLIError as exc:
+                self.operations.append(Operation("bridge_preflight",tab,0,str(exc),
+                                                 self.requested_skill,exc.connection_stage))
+                raise
             await self._call(tab, name, "bind", "--page", target)
             try:
                 state = await self._call(tab, name, "state")

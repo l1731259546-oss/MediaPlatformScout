@@ -124,7 +124,7 @@ class BrowserSession:
         self._expose_cdp = expose_cdp
         self._endpoint = None
         self._executable = executable
-        if not executable and os.getenv("MPS_CHROMIUM_BIN"):
+        if not executable and os.getenv("MPS_CHROMIUM_BIN") and not (sys.platform=="win32" and extension_dir):
             self._executable = str(runtime.directory("MPS_CHROMIUM_BIN", ""))
         self._probe = probe
         self._lock = asyncio.Lock()
@@ -185,6 +185,8 @@ class BrowserSession:
                     executable = shutil.which("google-chrome") or shutil.which("chromium")
                 if self._extension is not None:
                     executable = self._executable  # Default to Playwright Chromium for unpacked extensions.
+                    if not executable and not self.config.headed:
+                        options["channel"] = "chromium"  # Full Chromium supports extensions in headless mode.
                 env = {k: os.environ[k] for k in (
                     "HOME", "PATH", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "LANG",
                     "XDG_RUNTIME_DIR", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "LOCALAPPDATA",
