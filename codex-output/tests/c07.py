@@ -72,7 +72,7 @@ class Endpoint:
             assert len(content)==2 and content[1]["image_url"]["url"].startswith("data:image/png;base64,")
             self.images.append(meta["work_id"])
             # Synthetic replies exercise the two decision paths only. Scoring reads labels separately.
-            data = dict(decision="通过" if meta["work_id"]=="a01" else "不通过",
+            data = dict(decision=meta["work_id"]=="a01",
                         reason="模拟画面判定",evidence_note="")
         else:
             assert text.startswith("$"+SKILL+" ")

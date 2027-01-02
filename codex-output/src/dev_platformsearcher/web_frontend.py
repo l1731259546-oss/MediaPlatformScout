@@ -614,7 +614,7 @@ function render(s){
  $('feed').replaceChildren(...s.reviews.map(r=>{
   const card=el('article');
   if(r.image){const img=el('img');img.src=base+r.image;img.alt=r.title||r.id;img.loading='lazy';card.append(img)}
-  const tag=el('span',r.decision||'审核异常');tag.className='tag'+(r.decision==='通过'?'':' no');
+  const tag=el('span',r.decision==='不通过'?'未通过':r.decision||'审核异常');tag.className='tag'+(r.decision==='通过'?'':' no');
   card.append(tag,el('p',r.title||r.id),el('small',r.id),el('p',r.reason));
   if(r.note)card.append(el('small','证据提示 · '+r.note));
   if(/^https?:\/\//i.test(r.source))card.append(link(r.source,'查看来源'));

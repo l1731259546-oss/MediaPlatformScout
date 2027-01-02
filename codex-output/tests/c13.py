@@ -206,7 +206,7 @@ def setup(folder,case,part,mode):
                     match = ("红色" if part=="red" else "蓝色") in obj["description"]
                 else:
                     match = ("红色" if RED in text else "蓝色") in obj["title"] if key.startswith("W") else key!="a02"
-                answer = dict(decision="通过" if match else "不通过",reason="模拟审核依据当前材料",evidence_note="")
+                answer = dict(decision=bool(match),reason="模拟审核依据当前材料",evidence_note="")
             else:
                 phase = "select"
                 if case in ("T05","T11"):
@@ -278,7 +278,7 @@ def setup(folder,case,part,mode):
         obj = parse(message,role)
         if (case=="T09" and (current["key"]=="W001" and current["n"]<=2 or current["key"]=="W002")
                 or case=="T14" and not live and current["key"]=="W001" and current["n"]==1):
-            if obj.get("decision")=="通过":
+            if obj.get("decision") is True:
                 if live:
                     from langsmith import trace
                     with trace("C13.inject_after_response",inputs=dict(current)):

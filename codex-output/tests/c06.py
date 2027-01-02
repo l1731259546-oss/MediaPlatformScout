@@ -37,7 +37,7 @@ class Endpoint:
         if "材料：" in text:
             title = json.loads(text.split("材料：",1)[1])["title"]
             assert not red or "未取得 comments" in text
-            data = dict(decision="通过" if ("红色" in title)==red else "不通过",
+            data = dict(decision=("红色" in title)==red,
                         reason="根据标题："+title,evidence_note="")
         elif "仅规划本次采集" in text:
             data = dict(platforms=["Pinterest"],queries=["红色茶杯" if red else "蓝色茶杯"],

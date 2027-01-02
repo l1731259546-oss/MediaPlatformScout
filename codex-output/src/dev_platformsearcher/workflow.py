@@ -263,9 +263,9 @@ class Workflow:
                     self._emit("preview_decision",capture_id=capture_id,review_version=version,
                                preview_state=preview_state,proposed=proposed,effective=effective,drift=drift)
                 preview = dict(preview_state=preview_state,preview_report=report)
-            def report_attempt(attempt):
+            def report_attempt(attempt, **raw_decision):
                 self._emit("review_error",capture_id=attempt.capture_id,review_version=attempt.version,
-                           attempt=attempt.attempt,error=attempt.error,exhausted=attempt.exhausted)
+                           attempt=attempt.attempt,error=attempt.error,exhausted=attempt.exhausted,**raw_decision)
 
             self._activity("reviewer", "reviewing", capture_id=capture_id)
             with self._span("workflow.review", requirement_version=version):

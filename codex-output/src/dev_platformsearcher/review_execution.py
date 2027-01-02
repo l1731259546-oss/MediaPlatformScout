@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from .config import ReviewBudget
+from .diagnostics import redact
 from .task_planning import ResponseError, response_object
 from .work_store import Capture, ReviewAttempt, WorkStore
 
@@ -26,7 +27,7 @@ class PreviewDirective:
 def review_fields(obj, limit):
     """Normalize presentation details while keeping binary decisions strict."""
     decision,reason,note = obj.get("decision"),obj.get("reason"),obj.get("evidence_note")
-    if not isinstance(decision,str) or decision.strip() not in ("通过","不通过"):
+    if type(decision) is not bool:
         raise ResponseError("reviewer","invalid_decision")
     if not isinstance(reason,str) or not reason.strip():
         raise ResponseError("reviewer","invalid_reason")
@@ -35,7 +36,7 @@ def review_fields(obj, limit):
     reason = reason.strip()
     if len(reason)>limit:
         reason = reason[:limit-1].rstrip()+"…" if limit>1 else reason[0]
-    return dict(decision=decision.strip(),reason=reason,evidence_note=(note or "").strip())
+    return dict(decision="通过" if decision else "不通过",reason=reason,evidence_note=(note or "").strip())
 
 
 class ReviewExecutor:
@@ -102,7 +103,7 @@ class ReviewExecutor:
         return [SystemMessage(content=self.prompt), HumanMessage(
             content=[{"type":"text","text":prompt}, *parts])], note
 
-    async def attempt(self, cap: Capture, version: int, *, plan=None, trace_id=None, preview_state=None, preview_report=None) -> ReviewAttempt | PreviewDirective:
+    async def attempt(self, cap: Capture, version: int, *, plan=None, trace_id=None, preview_state=None, preview_report=None, attempt_report=None) -> ReviewAttempt | PreviewDirective:
         async with self.lock:
             current = self.store.task.progress().requirement
             if current.version != version or not any(
@@ -113,6 +114,7 @@ class ReviewExecutor:
                 return previous[-1]
             if previous and plan is None:
                 raise ValueError("技术失败后需主 Agent 重新规划")
+            raw_decision = {}
             try:
                 async with asyncio.timeout(self.limits(cap).timeout_seconds):
                     messages, note = await asyncio.to_thread(self.prepare, cap, current.text,
@@ -123,24 +125,34 @@ class ReviewExecutor:
                         messages[0] = SystemMessage(content=self.prompt+"\n当前缺图状态："+labels[preview_state])
                     if previous and previous[-1].error.startswith("reviewer."):
                         messages[0].content += ("\n上次回答结构校验失败（"+previous[-1].error+
-                            "）。按当前缺图状态要求的 JSON 字段重新输出，只给一个对象。")
+                            "）。按当前缺图状态要求的 JSON 字段重新输出，只给一个对象。"
+                            "如需输出 decision，值必须为 JSON 布尔值 true 或 false，不加引号。")
                     answer = await self.model.ainvoke(messages)
                     obj = response_object(answer, "reviewer")
+                    value = obj.get("decision")
+                    raw_decision["raw_decision_type"] = type(value).__name__ if "decision" in obj else "missing"
+                    if "decision" in obj:
+                        raw_decision["raw_decision"] = redact(value if isinstance(value,str)
+                                                               else json.dumps(value,ensure_ascii=False))
+
                     if preview_state in ("first_missing","still_missing"):
                         proposed = obj.get("action",obj.get("decision"))
                         expected = "request_preview" if preview_state=="first_missing" else "不通过"
                         fields = {"action","reason"} if preview_state=="first_missing" else {
                             "decision","reason","evidence_note"}
-                        valid = (proposed==expected and set(obj)==fields
-                                 and all(isinstance(v,str) for v in obj.values())
+                        reported = ("通过" if proposed else "不通过") if type(proposed) is bool else (
+                            "request_preview" if proposed=="request_preview" else "invalid")
+                        valid = ((proposed=="request_preview" if preview_state=="first_missing" else proposed is False)
+                                 and set(obj)==fields
+                                 and isinstance(obj["reason"],str)
+                                 and (preview_state=="first_missing" or isinstance(obj["evidence_note"],str))
                                  and 0<len(obj["reason"].strip())<=self.budget.max_reason_chars)
                         if preview_report:
-                            preview_report(proposed if proposed in ("request_preview","通过","不通过") else "invalid",
-                                           expected,not valid)
+                            preview_report(reported,expected,not valid)
                         if preview_state=="first_missing":
                             return PreviewDirective()
                         if not valid:
-                            obj = dict(decision="不通过",reason="已补图仍无可用画面",
+                            obj = dict(decision=False,reason="已补图仍无可用画面",
                                        evidence_note="补图尝试已用完")
                     obj = review_fields(obj,self.budget.max_reason_chars)
                     if preview_state=="recovered" and preview_report:
@@ -153,11 +165,15 @@ class ReviewExecutor:
                         preview_report(exc.code,effective,True)
                     if preview_state=="first_missing":
                         return PreviewDirective()
-                    obj = dict(decision="不通过",reason="已补图仍无可用画面",evidence_note="补图尝试已用完")
+                    obj = review_fields(dict(decision=False,reason="已补图仍无可用画面",
+                                             evidence_note="补图尝试已用完"),self.budget.max_reason_chars)
                 else:
                     if preview_state=="recovered" and preview_report:
                         preview_report(exc.code,"invalid",True)
                     obj = {"error": exc.code}
             except Exception as exc:
                 obj = {"error":type(exc).__name__}
-            return self.store.record_review(cap.key,version,capture_id=cap.id,trace_id=trace_id,**obj)
+            row = self.store.record_review(cap.key,version,capture_id=cap.id,trace_id=trace_id,**obj)
+            if row.error and attempt_report:
+                attempt_report(row,**raw_decision)
+            return row

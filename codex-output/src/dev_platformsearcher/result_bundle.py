@@ -199,6 +199,9 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                                 entry["reason"] = _share_text(data.get("reason",""))
                                 reviews.append(entry)
                             else:
+                                for field in ("raw_decision","raw_decision_type"):
+                                    if isinstance(data.get(field),str):
+                                        entry[field] = _share_text(data[field])
                                 review_errors.append(entry)
                         if entry.get("action")=="detail_skipped":
                             entry["diagnostic_codes"] = DIAGNOSTIC_CODES.findall(redact(data.get("reason","")))
@@ -244,7 +247,7 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
     # images or unrecognized personal information, so never copy it wholesale.
     body = html.escape(json.dumps(summary,ensure_ascii=False,indent=2))
     table = "".join("<li>" + html.escape(" · ".join(filter(None,(
-        r.get("title",""), r.get("decision","审核异常"), r.get("reason") or r.get("error",""),
+        r.get("title",""), ("未通过" if r.get("decision")=="不通过" else r.get("decision","审核异常")), r.get("reason") or r.get("error",""),
         r.get("source",""))))) + "</li>" for r in reviews)
     view = ('<!doctype html><meta charset="utf-8">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">'

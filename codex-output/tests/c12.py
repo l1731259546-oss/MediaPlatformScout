@@ -124,7 +124,7 @@ class Endpoint:
             assert len(content)>=2 and all(x["type"]=="image_url" for x in content[1:])
             key = json.loads(text.split("材料：",1)[1])["work_id"]
             yellow = key in ("a01","a04")
-            answer = dict(decision="通过" if yellow!=(V2 in text) else "不通过",
+            answer = dict(decision=yellow!=(V2 in text),
                           reason="左侧有黄色方块" if yellow else "左侧无黄色方块",evidence_note="")
         return c05.response(req,answer,len(str(messages)))
 

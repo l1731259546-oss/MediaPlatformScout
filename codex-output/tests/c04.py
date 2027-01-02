@@ -52,7 +52,7 @@ def mock(client, request, **kw):
         prompt = prompt[0]["text"]
     if "材料：" in prompt:
         system = body["messages"][0]["content"]
-        assert "已补图仍缺图时，必须判“不通过”" in system and "evidence_note" in system
+        assert "已补图仍缺图时，decision 必须为 false" in system and "evidence_note" in system
         assert "与某项用户条件相冲突的具体事实" in system
         assert "详情描述本身就是内容证据" in system
         evidence = json.loads(prompt.split("材料：",1)[1])
@@ -61,7 +61,7 @@ def mock(client, request, **kw):
         assert (evidence["author"] is None) == ("作者未知" in prompt)
         assert isinstance(evidence["promoted"],bool) and evidence["description"]
         negative = not matches_details(evidence)
-        answer = dict(decision="不通过" if negative else "通过",
+        answer = dict(decision=not negative,
                       reason="详情不符合条件" if negative else "详情记载原木客厅",evidence_note="")
     elif "仅规划本次采集" in prompt:
         answer = dict(platforms=["Pinterest"],queries=["原木客厅","木质客厅"],exclude=["推广"],
@@ -136,7 +136,7 @@ def save(store, i, **kw):
     store.task.enter_detail(x.key)
     return store.save(x.key,x.source,**kw)
 
-def answer(decision="通过",reason="原木客厅"):
+def answer(decision=True,reason="原木客厅"):
     return AIMessage(content=json.dumps(dict(decision=decision,reason=reason,evidence_note="")))
 
 class Probe:
@@ -205,7 +205,7 @@ async def check_budget():
         assert msg[0]["text"].count("唯一")==1 and f"唯一{i:03d}" in msg[0]["text"]
     probe.actions = [answer(reason="字"*50),answer(reason="字"*51)]
     assert (await executor.attempt(save(store,201),1)).decision=="通过"
-    assert (await executor.attempt(save(store,202),1)).error=="reviewer.invalid_reason_length"
+    assert len((await executor.attempt(save(store,202),1)).reason)==50
     probe.actions = [AIMessage(content="前言 {"),answer("待定")]
     assert (await executor.attempt(save(store,210),1)).error=="reviewer.malformed_json_object"
     assert (await executor.attempt(save(store,211),1)).error=="reviewer.invalid_decision"
@@ -239,7 +239,7 @@ async def check_recovery():
     planner = create_orchestrator(cfg.models,on_call=calls.append)
     recovery = ReviewRecovery(executor,planner)
     probe = executor.model = Probe([TimeoutError(),answer(),ValueError(),TimeoutError(),
-                                    AIMessage(content="invalid"),answer("不通过","厨房"),answer()])
+                                    AIMessage(content="invalid"),answer(False,"厨房"),answer()])
     a,b,c,d = [save(store,i,metadata={"title":"文"*3500+"尾部"}) for i in range(4)]
     first = await recovery.review(a,1,trace_id="mock-A")
     assert first.attempt==2 and first.decision=="通过"

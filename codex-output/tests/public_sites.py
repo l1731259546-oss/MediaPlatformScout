@@ -52,15 +52,15 @@ def setup(root,mode):
                     result = dict(action="request_preview",reason="需要补图")
                 else:
                     assert "当前缺图状态：已补图仍缺图" in system and "Blu-Anime Girl" in text
-                    result = dict(decision="不通过",reason="已补图仍无可用画面",evidence_note="")
+                    result = dict(decision=False,reason="已补图仍无可用画面",evidence_note="")
                 return c11.c05.response(req,result,len(text))
-            result=dict(decision="通过",reason="有公开说明",evidence_note="")
+            result=dict(decision=True,reason="有公开说明",evidence_note="")
             if mode=="offline-detail" and '/a/a07.html' in text:
-                result = dict(decision=" 通过 ",reason="作品附有公开说明。"*12,analysis="额外字段")
+                result = dict(decision=True,reason="作品附有公开说明。"*12,analysis="额外字段")
             if mode=="offline-detail" and '/a/a08.html' in text:
                 review_visits["a08"] = review_visits.get("a08",0)+1
                 if review_visits["a08"]==1:
-                    result = dict(decision="通过",reason="")
+                    result = dict(decision=True,reason="")
                 else:
                     assert "reviewer.invalid_reason" in messages[0]["content"]
         else:
@@ -264,6 +264,7 @@ def run(backend,mode):
                 assert [e["attempt"] for e in exhausted]==[1,2,3]
                 assert all(e["error"]=="reviewer.invalid_decision" for e in exhausted)
                 assert exhausted[-1]["exhausted"] and exhausted[-1]["title"]
+                assert all(e["raw_decision"]=="不确定" and e["raw_decision_type"]=="str" for e in exhausted)
                 recovered, = [e for e in errors if e["source"].endswith("/a08.html")]
                 assert recovered["error"]=="reviewer.invalid_reason" and recovered["attempt"]==1
                 assert b"reviewer.invalid_decision" in z.read("html/final.html")

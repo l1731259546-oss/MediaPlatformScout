@@ -55,7 +55,7 @@ class Transport:
             assert len(messages)==2 and [m["role"] for m in messages]==["system","user"]
             assert markers==[f"C05W{len(self.seen):05d}"], "history_leak_or_wrong_work"
             self.seen.extend(markers)
-            answer = dict(decision="通过",reason="标题为蓝色茶杯",evidence_note="")
+            answer = dict(decision=True,reason="标题为蓝色茶杯",evidence_note="")
         elif "仅规划本次采集" in text:
             role = "orchestrator"
             assert not markers

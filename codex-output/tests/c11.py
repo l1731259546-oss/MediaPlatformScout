@@ -250,7 +250,7 @@ class Endpoint:
             data = dict(platforms=["fixture"],queries=["构成系列"],exclude=[],fields=[],
                         media=["image","video"],full_video=False,skill=None)
         elif role=="reviewer":
-            data = dict(decision="通过",reason="模拟材料读取",evidence_note="")
+            data = dict(decision=True,reason="模拟材料读取",evidence_note="")
         else:
             data = dict(indices=list(map(int,json.loads(text.splitlines()[-1]))))
         return c05.response(req,data,len(text))

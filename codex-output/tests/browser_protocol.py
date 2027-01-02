@@ -89,8 +89,8 @@ async def run():
         works = WorkStore(job)
         capture = works.save(key,URL,metadata={"title":"Blu-Anime Girl"},missing=("无可确认的作品预览",))
         model = SimpleNamespace(ainvoke=AsyncMock(side_effect=[
-            AIMessage(content=json.dumps(dict(decision="不通过",reason="无可确认的作品预览无可用画面",evidence_note=""))),
-            AIMessage(content=json.dumps(dict(decision="通过",reason="据标题是二次元角色",evidence_note="未目视复核"))),
+            AIMessage(content=json.dumps(dict(decision=False,reason="无可确认的作品预览无可用画面",evidence_note=""))),
+            AIMessage(content=json.dumps(dict(decision=True,reason="据标题是二次元角色",evidence_note="未目视复核"))),
         ]))
         reviewer = ReviewExecutor(works,{"model":model,"system_prompt":_PROMPT},ReviewBudget(MediaBudget(4,4000,4),MediaBudget(4,4000,4),50))
         async def inline(function,*args):

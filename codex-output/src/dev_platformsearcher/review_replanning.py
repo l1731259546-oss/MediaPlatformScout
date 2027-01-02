@@ -48,9 +48,7 @@ class ReviewRecovery:
             last = history[-1] if history else None
             while last is None or (last.error and not last.exhausted):
                 plan = await self._adjust(cap,last) if last else None
-                last = await self.executor.attempt(cap,version,plan=plan,trace_id=trace_id,**preview)
+                last = await self.executor.attempt(cap,version,plan=plan,trace_id=trace_id,attempt_report=attempt_report,**preview)
                 if isinstance(last,PreviewDirective):
                     return last
-                if last.error and attempt_report:
-                    attempt_report(last)
             return last
