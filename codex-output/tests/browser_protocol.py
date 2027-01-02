@@ -53,6 +53,31 @@ console.log(JSON.stringify(data));
 
 async def run():
     from dev_platformsearcher.task_state import WorkKey
+    from dev_platformsearcher.opencli_executor import OpenCLIError, OpenCLIExecutor
+    bridge = OpenCLIExecutor(None,None,platform="fixture",landing=URL)
+    envs = []
+    async def subprocess_stub(*args, **kwargs):
+        envs.append(kwargs["env"])
+        if len(envs)==1:
+            # The extension's longest reconnect backoff exceeds the old 15 s budget.
+            assert int(kwargs["env"]["OPENCLI_BROWSER_CONNECT_TIMEOUT"])>30
+            body = dict(ok=True,data={"target":"fixture"})
+            status = 0
+        else:
+            body = dict(ok=False,error=dict(code="BROWSER_CONNECT",
+                message="Browser Bridge extension not connected"))
+            status = 1
+        return SimpleNamespace(returncode=status,
+            communicate=AsyncMock(return_value=(json.dumps(body).encode(),b"")))
+    with patch("asyncio.create_subprocess_exec",side_effect=subprocess_stub):
+        assert await bridge._call("feed","fixture","bind")=={"target":"fixture"}
+        try:
+            await bridge._call("feed","fixture","bind")
+        except OpenCLIError as exc:
+            assert str(exc)=="BROWSER_CONNECT"
+            assert bridge.operations[-1].connection_stage=="extension_registration"
+        else:
+            raise AssertionError("expected connection failure")
     requested = "https://example.invalid/works/one?id=9&utm_source=fixture"
     key = WorkKey("example.invalid","one")
     executor = object.__new__(BrowserUseExecutor)
@@ -89,7 +114,6 @@ async def run():
     executor.store.task.enter_detail.assert_not_called()
 
     from dev_platformsearcher.browser_session import AccessRestricted, DetailFailure, NavigationAborted
-    from dev_platformsearcher.opencli_executor import OpenCLIExecutor
     opencli = OpenCLIExecutor(executor.session,executor.store,platform="example.invalid",
                               landing=URL,session_navigation=True)
     opencli.observe = AsyncMock()

@@ -300,7 +300,9 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                 rows = json.loads(path.read_text(encoding="utf-8")).get("opencli",[])
                 operations = [
                     dict(command=row["command"],tab=row["tab"],code=row["error"],
-                         elapsed_ms=row.get("elapsed_ms"))
+                         elapsed_ms=row.get("elapsed_ms"), connection_stage=row.get("connection_stage")
+                         if row.get("connection_stage") in ("bridge_connect","extension_registration",
+                            "profile_selection","profile_disconnected","daemon_start","daemon_version") else None)
                     for row in rows if row.get("command") in {
                         "navigate","verify","bind","state","eval","open","scroll","click","screenshot","unbind"}
                     and row.get("tab") in ("feed","detail") and isinstance(row.get("error"),str)

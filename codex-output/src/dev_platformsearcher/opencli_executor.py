@@ -21,6 +21,22 @@ class OpenCLIError(RuntimeError):
     """Safe diagnostic code. Raw CLI output may contain private page data."""
 
 
+def _bridge_stage(error):
+    message = error.get("message")
+    if not isinstance(message,str):
+        return "bridge_connect"
+    for prefix,stage in (
+        ("Browser Bridge extension not connected","extension_registration"),
+        ("Multiple Browser Bridge profiles","profile_selection"),
+        ("Browser profile ","profile_disconnected"),
+        ("Failed to start opencli daemon","daemon_start"),
+        ("Stale daemon could not be replaced","daemon_version"),
+    ):
+        if message.startswith(prefix):
+            return stage
+    return "bridge_connect"
+
+
 @dataclass(frozen=True)
 class Operation:
     command: str
@@ -28,6 +44,7 @@ class Operation:
     elapsed_ms: float
     error: str | None
     requested_skill: str | None
+    connection_stage: str | None = None
 
 
 def _origin(url):
@@ -93,7 +110,8 @@ class OpenCLIExecutor:
         env.update(runtime.child_system_env())
         # Let the CLI report a handshake or command error before the outer watchdog.
         opening = args[0] == "open"
-        env.update(OPENCLI_BROWSER_CONNECT_TIMEOUT="15",
+        # Leave time for reconnect backoff and the extension’s 30 s keepalive.
+        env.update(OPENCLI_BROWSER_CONNECT_TIMEOUT="45",
                    OPENCLI_BROWSER_COMMAND_TIMEOUT="45" if opening else "20")
         profile = ["--profile", self.profile] if self.profile else []
         proc = await asyncio.create_subprocess_exec(
@@ -101,7 +119,7 @@ class OpenCLIExecutor:
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env=env)
         try:
-            async with asyncio.timeout(75 if opening else 45):
+            async with asyncio.timeout(100 if opening else 80):
                 raw, _ = await proc.communicate()
         except TimeoutError:
             raise OpenCLIError("dispatch_timeout_" + args[0]) from None
@@ -120,12 +138,15 @@ class OpenCLIExecutor:
             code = error.get("code") if isinstance(error, dict) else None
             if not isinstance(code, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", code):
                 code = "command_failed"
-            raise OpenCLIError(code)
+            exc = OpenCLIError(code)
+            if code=="BROWSER_CONNECT":
+                exc.connection_stage = _bridge_stage(error)
+            raise exc
         return body.get("data")
 
     async def _call(self, tab, name, command, *args):
         start = time.monotonic()
-        error = None
+        error = stage = None
         try:
             span = self.trace.event("opencli."+command, backend="opencli", agent_role="collector",
                                     module_id="B19") if self.trace else nullcontext()
@@ -133,10 +154,11 @@ class OpenCLIExecutor:
                 return await self._dispatch([command, *args, "--session", name])
         except BaseException as exc:
             error = str(exc) if isinstance(exc, OpenCLIError) else type(exc).__name__
+            stage = getattr(exc,"connection_stage",None)
             raise
         finally:
             self.operations.append(Operation(command, tab, (time.monotonic()-start)*1000,
-                                             error, self.requested_skill))
+                                             error, self.requested_skill,stage))
 
     async def _release(self, tab, name, page, target):
         # A timed-out navigate may still own the Bridge lease. Only retry cleanup.
