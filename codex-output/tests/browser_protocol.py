@@ -196,6 +196,26 @@ async def run():
         assert driver.operate.await_count==2
         driver.operate.reset_mock()
     feed.version = 1
+    fresh = dict(data,y=data["y"]+20)
+    with patch("asyncio.sleep",AsyncMock()):
+        with patch.object(driver,"operate",AsyncMock(side_effect=[BrowserUseError("stale_view"),{}])) as op:
+            with patch.object(driver,"observe",AsyncMock(return_value=fresh)):
+                assert await feed.advance("scroll",None,dict(data,bottom=False)) is fresh
+            assert op.await_count==2 and op.await_args.args[1] is fresh
+
+        shifted = dict(fresh,nodes=list(reversed(data["nodes"])))
+        old_button = next(i for i,node in enumerate(data["nodes"]) if node["type"]=="button")
+        new_button = next(i for i,node in enumerate(shifted["nodes"]) if node["type"]=="button")
+        with patch.object(driver,"operate",AsyncMock(side_effect=[BrowserUseError("stale_reference"),{}])) as op:
+            with patch.object(driver,"observe",AsyncMock(return_value=shifted)):
+                assert await feed.advance("more",old_button,data) is shifted
+            assert op.await_args.args==("feed",shifted,"click",new_button)
+
+        with patch.object(driver,"operate",AsyncMock(side_effect=BrowserUseError("stale_view"))) as op:
+            with patch.object(driver,"observe",AsyncMock(return_value=fresh)):
+                assert isinstance(await feed.advance("scroll",None,dict(data,bottom=False)),WaitingForUser)
+            assert op.await_count==3
+            service._activity.assert_called_with("collector","stale_view_exhausted",diagnostic_code="stale_view")
     modal = dict(data,modal=True,loginOnly=True,nodes=[
         dict(type="button",name="Sign in"),dict(type="button",name="",dismissLabel="Close dialog"),
         dict(type="button",name="×")])

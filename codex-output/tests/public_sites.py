@@ -144,11 +144,15 @@ def setup(root,mode):
 
     preview_retry = False
     blank_sent = False
+    feed_stale = False
 
     async def exchange(driver,line):
-        nonlocal preview_retry,blank_sent
+        nonlocal preview_retry,blank_sent,feed_stale
         request=json.loads(line)
         page=next(p for p in driver.session._context.pages if p.slot==request["target"])
+        if mode=="offline-detail" and page.url==URL and request["action"]=="scroll" and not feed_stale:
+            feed_stale = True
+            raise BrowserUseError("stale_view")
         if mode=="offline-detail" and request["action"]=="inspect" and page.url.endswith(("a02.html","a05.html")):
             attempts[page.url] = attempts.get(page.url,0)+1
             if page.url.endswith("a05.html") or attempts[page.url]==1:
@@ -228,7 +232,7 @@ def run(backend,mode):
         expected={"eval","click","scroll","screenshot"} if backend=="opencli" else {"inspect","click","scroll","crop"}
         assert expected<=cmds
         errors = [r["error"] for r in ops[backend] if r["error"]]
-        assert errors == (["stale_reference"]+["driver_command_timeout"]*3 if mode=="offline-detail" else [])
+        assert sorted(errors) == sorted(["stale_reference","stale_view"]+["driver_command_timeout"]*3 if mode=="offline-detail" else [])
         if mode=="offline-detail":
             from dev_platformsearcher.result_bundle import export_result
             from zipfile import ZipFile
@@ -245,6 +249,8 @@ def run(backend,mode):
                 assert not any(b"fake-cookie-raw" in z.read(name) or b"fake-key-raw" in z.read(name)
                                for name in z.namelist())
                 events = [json.loads(line) for line in z.read("logs/events.jsonl").splitlines()]
+                assert any(e.get("action")=="stale_view_retry" and e.get("diagnostic_codes")==["stale_view"]
+                           for e in events)
                 assert sum(e["kind"]=="preview_requested" for e in events)==2
                 assert [e["outcome"] for e in events if e["kind"]=="preview_backfill"]==["recovered","still_missing"]
                 assert "Blu-Anime Girl" not in html

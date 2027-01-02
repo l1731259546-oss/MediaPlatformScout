@@ -223,8 +223,9 @@ class OpenCLIExecutor:
                 raise OpenCLIError("navigation_unconfirmed")
             return data
         except BaseException as exc:
-            if not (command=="crop" and isinstance(exc,CapabilityError)
-                    and str(exc) in ("stale_reference","stale_view","opencli_screenshot_crop_empty")):
+            stale = command in ("scroll","click","crop") and str(exc) in ("stale_reference","stale_view")
+            empty_crop = command=="crop" and str(exc)=="opencli_screenshot_crop_empty"
+            if not (isinstance(exc,CapabilityError) and (stale or empty_crop)):
                 self._stopped = True
             raise
 

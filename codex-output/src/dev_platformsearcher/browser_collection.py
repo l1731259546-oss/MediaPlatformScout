@@ -178,6 +178,41 @@ class BrowserFeed:
             return "more",more[0]
         return None
 
+    async def operate_fresh(self, tab, view, action, target=None):
+        """Retry a rejected operation with a newly observed viewport."""
+        from .browser_use_executor import BrowserUseError
+        from .opencli_executor import OpenCLIError
+
+        label = view["nodes"][target]["name"] if action=="click" else None
+        for attempt in range(3):
+            self.check()
+            try:
+                result = await self.driver().operate(tab,view,action,target)
+            except (CapabilityError,BrowserUseError,OpenCLIError) as exc:
+                code = str(exc)
+                if code not in ("stale_view","stale_reference"):
+                    raise
+                if attempt==2:
+                    self.report_validation("stale_view_exhausted",code)
+                    return WaitingForUser("页面持续变化，无法确认操作位置，请检查页面后继续")
+                self.report_validation("stale_view_retry",code)
+            else:
+                return result if isinstance(result,WaitingForUser) else None
+
+            await asyncio.sleep(.2)
+            self.check()
+            current = await self.driver().observe(tab,view["url"])
+            if isinstance(current,WaitingForUser) or current["modal"] or current.get("loginOnly"):
+                return current
+            if action=="click":
+                matches = [i for i,node in enumerate(current["nodes"])
+                           if node["type"]=="button" and node["name"]==label]
+                if len(matches)!=1:
+                    return current
+                target = matches[0]
+                button(current["nodes"][target],False)
+            view = current
+
     async def advance(self, action, target, view):
         self.check()
         if action=="end" or (action in ("scroll","wait") and view["bottom"]):
@@ -197,16 +232,16 @@ class BrowserFeed:
             self.pages.add(dest)
             return await self.read()
         if action in ("scroll","more"):
-            notice = await self.driver().operate("feed",view,"scroll" if action=="scroll" else "click",target)
-            if isinstance(notice,WaitingForUser):
+            notice = await self.operate_fresh("feed",view,"scroll" if action=="scroll" else "click",target)
+            if notice is not None:
                 return notice
         if action=="end":
             # The model's end signal is only a proposal. Probe the bottom
             # for lazy loading, including lists that still report bottom=true.
             for _ in range(2):
                 self.check()
-                notice = await self.driver().operate("feed",view,"scroll")
-                if isinstance(notice,WaitingForUser):
+                notice = await self.operate_fresh("feed",view,"scroll")
+                if notice is not None:
                     return notice
                 await asyncio.sleep(2.5)
                 self.check()
@@ -372,9 +407,13 @@ class BrowserFeed:
                     break
                 self.check()
                 if ready and seek:
-                    moved = await self.driver().operate("detail",view,"scroll")
+                    moved = await self.operate_fresh("detail",view,"scroll")
                     if isinstance(moved,WaitingForUser):
                         return moved
+                    if moved is not None:
+                        view = await self.unobstructed("detail",moved)
+                        if isinstance(view,WaitingForUser):
+                            return view
                     scrolled = True
                 await asyncio.sleep(delay)
                 self.check()

@@ -298,7 +298,7 @@ class BrowserUseExecutor:
             try:
                 return await self._step_once(tab,action,expected,url,**fields)
             except BrowserUseError as exc:
-                if tab=="detail" and action=="crop" and str(exc) in ("stale_reference","stale_view"):
+                if action in ("scroll","click","crop") and str(exc) in ("stale_reference","stale_view"):
                     raise
                 if tab!="detail" or action not in ("inspect","snapshot","crop") or str(exc) not in _COMMUNICATION_CODES:
                     self._stopped = True
