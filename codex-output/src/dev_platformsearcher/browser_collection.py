@@ -340,7 +340,8 @@ class BrowserFeed:
         try:
             return await self._resolve(key,url,instruction)
         except DetailCommunicationError as exc:
-            self.service._activity("collector","detail_skipped",reason=str(exc))
+            self.service._activity("collector","detail_skipped",reason=str(exc),
+                                   diagnostic_code=str(exc),source=url,actual_url=exc.actual_url)
             return None
 
     async def backfill(self, cap):
@@ -349,7 +350,10 @@ class BrowserFeed:
 
     async def _resolve(self,key,url,instruction,*,backfill=None):
         self.check()
+        observed_url = url
         async def package(view):
+            nonlocal observed_url
+            observed_url = view["url"]
             view = await self.unobstructed("detail",view)
             if isinstance(view,WaitingForUser):
                 return view
@@ -374,7 +378,7 @@ class BrowserFeed:
                     scrolled = True
                 await asyncio.sleep(delay)
                 self.check()
-                view = await self.unobstructed("detail",await self.driver().observe("detail",url))
+                view = await self.unobstructed("detail",await self.driver().observe("detail",observed_url))
                 if isinstance(view,WaitingForUser):
                     return view
             if not view["text"] and not view["nodes"] and not view["snapshot"]:
@@ -431,7 +435,7 @@ class BrowserFeed:
                         await asyncio.sleep(.5)
                         self.check()
                         screenshot_view = await self.unobstructed(
-                            "detail",await self.driver().observe("detail",url))
+                            "detail",await self.driver().observe("detail",observed_url))
                         if isinstance(screenshot_view,WaitingForUser):
                             return screenshot_view
                         matches = [j for j,node in enumerate(screenshot_view["nodes"]) if node==selected_node]
@@ -463,7 +467,7 @@ class BrowserFeed:
                 return None
             if status not in (200,202):
                 raise CapabilityError(f"navigation_http_{status}")
-            payload = await package(await self.driver().observe("detail",url))
+            payload = await package(await self.driver().observe("detail",observed_url))
             if isinstance(payload,WaitingForUser) or not payload["media"]:
                 return None
             for field,value in backfill.metadata.items():
@@ -473,7 +477,7 @@ class BrowserFeed:
 
         while True:
             if key in self.service.task.visited():
-                view=await self.driver().observe("detail",url)
+                view=await self.driver().observe("detail",observed_url)
                 payload=view if isinstance(view,WaitingForUser) else await package(view)
                 if not isinstance(payload,WaitingForUser):
                     return self.service.store.save(key,url,**payload)

@@ -23,7 +23,7 @@ RESULTS = {"budget", "source_exhausted", "terminated", "cancelled", "failed",
 DIAGNOSTIC_CODES = re.compile(
     r"\b(?:http_[1-5][0-9]{2}|ERR_[A-Z_]+|document_commit|document_readiness|"
     r"navigation_tls_verification_failed|navigation_http_(?:None|[1-5][0-9]{2})|feed_stalled|pagination_cycle|"
-    r"user_wait_timeout|collector_no_valid_work_references|invalid_observation_reference|"
+    r"detail_redirect_(?:outside_origin|identity_changed)|navigation_unconfirmed|user_wait_timeout|collector_no_valid_work_references|invalid_observation_reference|"
     r"driver_(?:connect|command|shutdown)_timeout|dispatch_timeout_[a-z_]+|driver_disconnected|driver_pipe_closed|invalid_driver_output|IPCResponseTimeout|ConnectionResetError|BrokenPipeError|ConnectionError|TimeoutError)\b")
 
 
@@ -43,7 +43,7 @@ def safe_failure(data):
         return None
     stack = data.get("error_stack") or []
     chain = data.get("error_chain") or []
-    return dict(type=kind,stage=data.get("error_stage") if data.get("error_stage") in STAGES else None,
+    return dict(type=kind,message=_share_text(data.get("error_message") or ""),stage=data.get("error_stage") if data.get("error_stage") in STAGES else None,
                 stack=[frame for frame in stack[-32:] if STACK_FRAME.fullmatch(frame)],
                 chain=[entry["type"] for entry in chain[:10]
                        if ERROR_TYPE.fullmatch(entry.get("type",""))])
@@ -250,7 +250,13 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
                                         entry[field] = _share_text(data[field])
                                 review_errors.append(entry)
                         if entry.get("action")=="detail_skipped":
-                            entry["diagnostic_codes"] = DIAGNOSTIC_CODES.findall(redact(data.get("reason","")))
+                            code = data.get("diagnostic_code")
+                            entry["diagnostic_codes"] = ([code] if isinstance(code,str) and STOP_CODE.fullmatch(code)
+                                else DIAGNOSTIC_CODES.findall(redact(data.get("reason",""))))
+                            codes.update(entry["diagnostic_codes"])
+                            for field in ("source","actual_url"):
+                                if isinstance(data.get(field),str):
+                                    entry[field] = _share_url(data[field])
                         if entry.get("action") in ("validation_retry","validation_recovery"):
                             code = data.get("diagnostic_code")
                             if isinstance(code,str) and COLLECTOR_CODE.fullmatch(code):
@@ -311,6 +317,8 @@ def export_result(root, task_dir, state, backend, exit_code, *, screenshot=None)
         markdown = "# 测试结果\n\n" + f"{reason} · {counts}\n"
         if failure:
             markdown += f"\n## 失败诊断\n\n异常类型：{failure['type']}\n"
+            if failure.get("message"):
+                markdown += f"\n异常消息：{failure['message']}\n"
             if failure["stage"]:
                 markdown += f"\n阶段：{failure['stage']}\n"
             if "http_status" in failure:

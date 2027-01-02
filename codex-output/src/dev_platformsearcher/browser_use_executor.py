@@ -14,7 +14,7 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 
@@ -39,6 +39,10 @@ class BrowserUseError(RuntimeError):
 
 class DetailCommunicationError(BrowserUseError):
     """A detail read could not be recovered, but the session can continue."""
+
+    def __init__(self, code, *, actual_url=None):
+        super().__init__(code)
+        self.actual_url = actual_url
 
 
 _COMMUNICATION_CODES = {
@@ -152,6 +156,25 @@ def _origin(url):
     if p.scheme not in ("http", "https") or not p.hostname or p.username is not None:
         raise ValueError("需要授权的 HTTP(S) 来源")
     return p.scheme, p.hostname, p.port
+
+
+def _verified_detail_url(requested, actual):
+    try:
+        same_origin = _origin(requested)==_origin(actual)
+    except ValueError:
+        same_origin = False
+    if not same_origin:
+        raise DetailCommunicationError("detail_redirect_outside_origin",actual_url=actual)
+    want, got = urlsplit(requested),urlsplit(actual)
+    def query(url):
+        values = {}
+        for name,value in parse_qsl(url.query,keep_blank_values=True):
+            if not name.lower().startswith("utm_"):
+                values.setdefault(name,[]).append(value)
+        return values
+    if want.path!=got.path or want.fragment!=got.fragment or query(want)!=query(got):
+        raise DetailCommunicationError("detail_redirect_identity_changed",actual_url=actual)
+    return actual
 
 
 async def _target(page):
@@ -350,11 +373,15 @@ class BrowserUseExecutor:
             if status not in (200, 202):
                 raise BrowserUseError(f"navigation_http_{status}")
             async def verify(page):
+                if key is not None:
+                    return _verified_detail_url(url,page.url)
                 if page.url != url:
                     raise BrowserUseError("navigation_unconfirmed")
-            notice = await self.session.perform(self.platform, tab, verify)
-            if isinstance(notice, WaitingForUser):
-                return notice
+                return url
+            confirmed = await self.session.perform(self.platform, tab, verify)
+            if isinstance(confirmed, WaitingForUser):
+                return confirmed
+            url = confirmed
         else:
             seed = self.landing.partition("#")[0]+"#scout-"+uuid4().hex
             status = await self.session.navigate(self.platform, tab, seed)

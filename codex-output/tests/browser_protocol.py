@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from dev_platformsearcher.browser_collection import BrowserFeed, permitted, ref
 from dev_platformsearcher.browser_operations import OBSERVE, CapabilityError, button, observation
 from dev_platformsearcher.browser_session import WaitingForUser
-from dev_platformsearcher.browser_use_executor import _command, BrowserUseError
+from dev_platformsearcher.browser_use_executor import _command, BrowserUseError, BrowserUseExecutor
 from dev_platformsearcher.task_planning import ResponseError
 
 URL="https://example.invalid/list"
@@ -52,8 +52,44 @@ console.log(JSON.stringify(data));
 
 
 async def run():
+    from dev_platformsearcher.task_state import WorkKey
+    requested = "https://example.invalid/works/one?id=9&utm_source=fixture"
+    key = WorkKey("example.invalid","one")
+    executor = object.__new__(BrowserUseExecutor)
+    executor._lock = asyncio.Lock()
+    executor._stopped = False
+    executor.platform = "example.invalid"
+    executor.origin = ("https","example.invalid",None)
+    executor.session_navigation = True
+    page = SimpleNamespace(url="https://example.invalid/works/one?id=9")
+    async def perform(platform,tab,operation):
+        return await operation(page)
+    executor.session = SimpleNamespace(cdp_endpoint=True,navigate=AsyncMock(return_value=200),perform=perform)
+    executor.store = SimpleNamespace(task=SimpleNamespace(visited=lambda:[],enter_detail=Mock(),
+        progress=lambda:SimpleNamespace(remaining=15)),captures=lambda key:[],save=Mock())
+    executor.observe = AsyncMock(return_value={"url":page.url})
+    await executor.detail(key,requested,lambda view:dict(metadata=view))
+    executor.observe.assert_awaited_once_with("detail",page.url)
+    executor.store.task.enter_detail.assert_called_once_with(key)
+    executor.store.task.enter_detail.reset_mock()
+    executor.observe.reset_mock()
+    service = SimpleNamespace(_activity=Mock(),task=executor.store.task)
+    feed = BrowserFeed(service,executor,lambda:executor,"example.invalid",URL)
+    async def read_detail(key,url,instruction):
+        return await executor.detail(key,url,lambda view:dict(metadata=view))
+    feed._resolve = read_detail
+    for changed,code in (
+            ("https://example.invalid/works/one?id=10","detail_redirect_identity_changed"),
+            ("https://other.invalid/works/one?id=9","detail_redirect_outside_origin")):
+        page.url = changed
+        assert await feed.resolve(key,requested,"") is None
+        service._activity.assert_called_with("collector","detail_skipped",reason=code,
+                                             diagnostic_code=code,source=requested,actual_url=changed)
+    executor.observe.assert_not_awaited()
+    executor.store.task.enter_detail.assert_not_called()
+
     from dev_platformsearcher import browser_use_executor
-    from dev_platformsearcher.browser_use_executor import BrowserUseExecutor, DetailCommunicationError
+    from dev_platformsearcher.browser_use_executor import DetailCommunicationError
     from dev_platformsearcher.task_state import WorkKey
     store = SimpleNamespace(captures=lambda key:[],save=Mock(return_value="saved"),
         task=SimpleNamespace(visited=lambda:[],progress=lambda:SimpleNamespace(remaining=15)))

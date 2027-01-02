@@ -277,6 +277,7 @@ def run(backend,mode):
                 assert "collector.invalid_browser_action" in z.read("summary.md").decode()
                 skipped, = [e for e in events if e.get("action")=="detail_skipped"]
                 assert skipped["diagnostic_codes"]==["driver_command_timeout"]
+                assert skipped["source"]==BASE+"a/a05.html"
                 assert BASE+"a/a05.html" not in html
         print("PASS",backend,mode,f"15 visits, {s['passed']} delivered",folder,sorted(cmds),"model=0 trace=0",flush=True)
     finally:
