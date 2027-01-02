@@ -14,7 +14,10 @@ from .work_store import MediaInput
 
 LIST = """列表观察。只返回 JSON {"works":[],"action":"scroll","target":null}。
 works 仅选当前 objects 中 link 类型的作品详情，排除广告、账号、菜单、分类、导航和下载。
-优先分析当前需求的搜索结果。排除无关推荐流；若页面明显是无关推荐且没有相关候选，返回 works=[]、action="low_relevance"。
+顺序固定：先使用站内搜索入口，按当前需求和 direction 的关键词搜索；确认当前页是该关键词的搜索结果后，再筛选作品。
+未确认搜索时，works 必须为空。搜索仍在加载就返回 action="wait"；没有可用搜索入口或无法核实是否已搜索就返回 action="human"。
+严禁把首页、推荐流或热门榜单当成搜索结果，未确认搜索时禁止返回 low_relevance 或 end，也不滚动无关推荐流。
+只有已确认是当前关键词的搜索结果、页面加载完成且无相关候选，才可返回 works=[]、action="low_relevance"、target=null。
 可能相关但未显示格式或颜色的作品也进入详情核实。works 是编号数组。编号只用 objects 的键，不能用网址、文本或序号猜测。
 action 是处理完本批后的动作。下滚 scroll；有明确下一页链接用 next、加载更多按钮用 more，target 为对应编号。
 加载中用 wait。仅到底且无继续入口时 end。需要人工接管时 human。其他动作 target 必须为 null。
